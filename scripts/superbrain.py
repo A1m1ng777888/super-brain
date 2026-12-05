@@ -283,6 +283,10 @@ def cmd_memory_search(args):
         return
 
     print(f"Found {len(results)} matching memories:")
+    # 2026-11-28 量纲声明：sb_search.search_memories 返回的 score 是「本次检索内的
+    # 相对分」——归一化方式为 r / 本次最高分（sb_search.py:843），因此最高者恒为 1.0，
+    # 与查询质量无关。不加这行时调用方（含模型）会把 1.000 误读为绝对完美匹配。
+    print("  (Score 为本次检索内的相对分，最高者恒为 1.0，不可跨查询比较)")
     for mem, score, match_type in results:
         print(f"\n  [{match_type}] Score: {score:.3f} | ID: {mem['id']}")
         print(f"  Type: {mem['type']} | Entity: {mem['entity']} | Confidence: {mem['confidence']}")
@@ -1078,6 +1082,10 @@ def cmd_memory_search_corrected(args):
         print("No matching memories found.")
         return
     print(f"Found {len(results)} matching memories:")
+    # 2026-11-28 量纲声明：sb_search.search_memories 返回的 score 是「本次检索内的
+    # 相对分」——归一化方式为 r / 本次最高分（sb_search.py:843），因此最高者恒为 1.0，
+    # 与查询质量无关。不加这行时调用方（含模型）会把 1.000 误读为绝对完美匹配。
+    print("  (Score 为本次检索内的相对分，最高者恒为 1.0，不可跨查询比较)")
     for mem, score, match_type in results:
         print(f"\n  [{match_type}] Score: {score:.3f} | ID: {mem['id']}")
         print(f"  Type: {mem['type']} | Entity: {mem['entity']}")

@@ -859,6 +859,92 @@ def search_memories(query, memories, limit=10, similarity_threshold=0.15,
     return results[:limit]
 
 
+def search_memories_raw(query, memories, limit=10, dynamic_threshold=True,
+                        similarity_threshold=0.15, workspace=None):
+    """与 search_memories 同算法，但**额外返回原始 BM25 分**（R5-a 标定用）。
+
+    为什么单独开一个函数而不是给 search_memories 加第 4 个元组元素：
+    search_memories 有 8 个文件 11 处解包点（sb_context.py:290、sb_longterm.py:313、
+    sb_memory.py:576/616/653/1263、sb_perception.py:95、sb_pipeline.py:281、
+    sb_reasoning.py:384、superbrain.py:290/1089），改成 4 元组会一次性
+    炸掉 11 处 —— 而本函数只是标定工具，不需要动生产返回结构。
+    零回归优先。
+
+    Args:
+        与 search_memories 相同。
+
+    Returns:
+        dict，含：
+          - "results": [(memory, norm_score, match_type, raw_bm25), ...] 排序同原函数
+          - "top_base": 本次检索最高原始 BM25（不含 entity boost）
+          - "top_boosted": 含 entity boost 的最高原始分
+          - "n_candidates": 粗筛后候选数
+          - "n_total": 入参 memories 数
+        查询为空或全库无命中时，"results" 为 [] 且 "top_base" 为 0.0。
+    """
+    if not memories or not query:
+        return {"results": [], "top_base": 0.0, "top_boosted": 0.0,
+                "n_candidates": 0, "n_total": len(memories or [])}
+
+    query_tokens = tokenize(query)
+    query_lower_tokens = {t.lower() for t in query_tokens}
+    all_docs = [tokenize(m.get("content", "")) for m in memories]
+
+    bm_index = _build_bm25_index(memories)
+    bm_raw = _bm25_scores(_bm25_tokenize(query), bm_index)
+
+    candidates_raw = []
+    for i, memory in enumerate(memories):
+        bm = bm_raw[i]
+        if bm <= 0:
+            continue
+        kw_score = keyword_match_score(query_tokens, all_docs[i])
+        match_type = "keyword" if kw_score > 0.5 else "semantic"
+        candidates_raw.append((memory, match_type, bm))
+
+    if not candidates_raw:
+        return {"results": [], "top_base": 0.0, "top_boosted": 0.0,
+                "n_candidates": 0, "n_total": len(memories)}
+
+    entity_hit_flags = []
+    for mem, _mt, _bm in candidates_raw:
+        ent = (mem.get("entity") or "").strip().lower()
+        entity_hit_flags.append(bool(ent) and ent in query_lower_tokens)
+
+    top_base = max(c[2] for c in candidates_raw)
+    if top_base <= 0:
+        return {"results": [], "top_base": 0.0, "top_boosted": 0.0,
+                "n_candidates": len(candidates_raw), "n_total": len(memories)}
+
+    boosted_raw = [
+        c[2] * (ENTITY_HIT_MULTIPLIER if entity_hit_flags[i] else 1.0)
+        for i, c in enumerate(candidates_raw)
+    ]
+    top_boosted = max(boosted_raw)
+    base_norm = [c[2] / top_base for c in candidates_raw]
+    norm = [r / top_boosted for r in boosted_raw]
+
+    if dynamic_threshold:
+        effective_threshold = DYNAMIC_THRESHOLD_RATIO
+    else:
+        effective_threshold = max(0.0, min(1.0, similarity_threshold))
+
+    results = [
+        (candidates_raw[i][0], norm[i], candidates_raw[i][1], candidates_raw[i][2])
+        for i in range(len(candidates_raw))
+        if base_norm[i] >= effective_threshold
+    ]
+    results.sort(key=lambda x: x[1], reverse=True)
+
+    return {
+        "results": results[:limit],
+        "top_base": top_base,
+        "top_boosted": top_boosted,
+        "n_candidates": len(candidates_raw),
+        "n_total": len(memories),
+    }
+
+
 def find_duplicates(memories, similarity_threshold=0.85):
     """
     Find likely duplicate memories using a two-stage approach:
