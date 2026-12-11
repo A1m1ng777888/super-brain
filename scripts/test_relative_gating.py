@@ -49,8 +49,15 @@ def reset_workspace():
 
 
 def make_mem(i, confidence, days_old=0):
-    """构造指定置信度/年龄的测试记忆（access/ent 恒 0，隔离变量）。"""
-    ts = f"2026-08-{30 - days_old:02d}T10:00:00" if days_old < 30 else "2026-07-01T10:00:00"
+    """构造指定置信度/年龄的测试记忆（access/ent 恒 0，隔离变量）。
+
+    v3.16.1：时间戳改为**相对今天**计算。原版写死 2026-08 的绝对日期，
+    salience 的 recency 项随真实时间衰减，测试跑得越晚越容易整体掉到
+    手动阈值以下——T4「手动模式下低 salience 记忆也可常驻」在 2026-12
+    已恒定失败（原始 v3.16.0 同样失败，与被测逻辑无关，是夹具时间炸弹）。
+    """
+    from datetime import datetime, timedelta
+    ts = (datetime.now() - timedelta(days=days_old)).strftime("%Y-%m-%dT%H:%M:%S")
     return {
         "id": f"mem_rg_{i:04d}", "type": "fact", "entity": f"实体{i}",
         "content": f"相对门控测试记忆第{i}条内容", "confidence": confidence,

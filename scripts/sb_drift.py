@@ -72,20 +72,52 @@ except Exception as exc:  # pragma: no cover - 环境缺失时给出明确提示
 # 常量与口径
 # ---------------------------------------------------------------------------
 
-# 记忆正文里可能出现的仓库内顶级目录（用于限制正则范围，避免把网址/系统路径当仓库路径）
-REPO_TOP_DIRS = [
-    "本地知识库v1", "工具与产物", "超脑历史版本", "砚之身", "人格补全计划",
-    "Kindle改造项目", "super-brain-remotion", "TencentDB-Agent-Memory",
-    "鸿蒙开发工具", "超脑-Codex集成", "superbrain-mcp", "emilkowalski-skills",
-    "goutoujunshi", "备份", "书籍译制", "外部协助", "AAA考试专用", "AAA旅行专用",
-]
+# v3.16.1：原版在这里硬编码作者仓库的顶级目录名（REPO_TOP_DIRS）与 vault 目录名，
+# 与本文件 detect() 里「不硬编码任何作者路径——发布物必须 path-free」的约定冲突，
+# 也把作者的私有知识库结构带进了公开仓库（v3.15.0/v3.15.1 已带此内容上线）。
+# 现在改为**运行时从 repo_root 自动发现** + config 可覆盖，发布物不含任何个人路径。
+_TOP_DIR_DENYLIST = {
+    ".git", ".github", ".workbuddy", ".obsidian", ".vscode", ".idea",
+    "__pycache__", "node_modules", "venv", ".venv", "dist", "build",
+}
 
-# 路径提取：形如 本地知识库v1/项目档案/xxx.md
-PATH_RE = re.compile(
-    r"((?:" + "|".join(map(re.escape, REPO_TOP_DIRS)) + r")"
-    r"[A-Za-z0-9_\u4e00-\u9fff\.\-/]*)"
-    r"\.(?:md|py|json|html|zip|txt|js|ts|css|pdf|png|jpg|bat|ps1|sh)"
-)
+
+def _repo_top_dirs(repo_root):
+    """运行时发现仓库根下的顶级目录名（用于限制路径正则范围）。
+
+    优先用 config.drift.repo_top_dirs 显式覆盖；否则扫 repo_root 下的真实目录。
+    扫不到（repo_root 不存在/无权限）时返回空列表——正则退化为不匹配任何路径，
+    路径类检查全部跳过，**不会**退化成「把网址/系统路径当仓库路径」的假阳性。
+    """
+    override = (load_config() or {}).get("drift", {}).get("repo_top_dirs")
+    if isinstance(override, list) and override:
+        return [str(x) for x in override if str(x).strip()]
+    if not repo_root or not os.path.isdir(repo_root):
+        return []
+    try:
+        names = [n for n in os.listdir(repo_root)
+                 if n not in _TOP_DIR_DENYLIST and not n.startswith(".")
+                 and os.path.isdir(os.path.join(repo_root, n))]
+    except OSError:
+        return []
+    return sorted(names)
+
+
+def _vault_name():
+    """vault 目录名——取自 config.obsidian_vault_path 的 basename，不硬编码。"""
+    vault = (load_config() or {}).get("obsidian_vault_path")
+    return os.path.basename(os.path.abspath(vault)) if vault else None
+
+
+def _path_re(top_dirs):
+    """按顶级目录名构造路径提取正则；无目录名时返回永不匹配的正则。"""
+    if not top_dirs:
+        return re.compile(r"(?!x)x")
+    return re.compile(
+        r"((?:" + "|".join(map(re.escape, top_dirs)) + r")"
+        r"[A-Za-z0-9_\u4e00-\u9fff\.\-/]*)"
+        r"\.(?:md|py|json|html|zip|txt|js|ts|css|pdf|png|jpg|bat|ps1|sh)"
+    )
 
 # 占位符/明显非真实文件名（判为写法问题，不算真过期）
 PLACEHOLDER_RE = re.compile(r"(X\.Y\.Z|<[^>]+>|\{[^}]+\}|\*|xxx|XXX)")
@@ -125,7 +157,7 @@ def _node_name_map(nodes):
     return name_map
 
 
-def _resolve_candidates(raw_path, repo_root):
+def _resolve_candidates(raw_path, repo_root, vault_name=None):
     """把记忆里的相对路径还原为「多个候选绝对路径」。
 
     超脑记忆的路径基准并不统一，实测存在三种写法（2026-10-20 实证）：
@@ -135,6 +167,8 @@ def _resolve_candidates(raw_path, repo_root):
 
     因此绝不能只用单一基准判定「文件不存在」——那是测量工具的错误，不是被测对象的错误。
     这里返回候选列表，任一命中即视为存在，并回报命中的基准名，便于分析口径漂移。
+
+    v3.16.1：vault 目录名改为参数传入（来自 config），不再硬编码。
     """
     p = raw_path.replace("\\", "/")
     p = re.sub(r"/{2,}", "/", p).strip().strip("/")
@@ -142,22 +176,23 @@ def _resolve_candidates(raw_path, repo_root):
     candidates = []
     # 基准 1：仓库根，原样拼接
     candidates.append(("repo_root", os.path.join(repo_root, p.replace("/", os.sep))))
-    # 基准 2：仓库根 + vault 子目录（处理「本地知识库v1/xxx」被误当 vault 内路径的情况）
-    vault = os.path.join(repo_root, "本地知识库v1")
-    if os.path.isdir(vault):
+    vault = os.path.join(repo_root, vault_name) if vault_name else None
+    if vault and os.path.isdir(vault):
+        # 基准 2：仓库根 + vault 子目录（处理「<vault>/xxx」被误当 vault 内路径的情况）
         candidates.append(("vault_as_root", os.path.join(vault, p.replace("/", os.sep))))
-    # 基准 3：剥掉重复的「本地知识库v1/」前缀后，在仓库根下解析
-    stripped = re.sub(r"^(本地知识库v1/)+", "", p)
-    if stripped != p:
-        candidates.append(("repo_root_stripped", os.path.join(repo_root, stripped.replace("/", os.sep))))
-        if os.path.isdir(vault):
-            candidates.append(("vault_stripped", os.path.join(vault, stripped.replace("/", os.sep))))
+    if vault_name:
+        # 基准 3：剥掉重复的「<vault>/」前缀后，在仓库根下解析
+        stripped = re.sub(r"^(?:" + re.escape(vault_name) + r"/)+", "", p)
+        if stripped != p:
+            candidates.append(("repo_root_stripped", os.path.join(repo_root, stripped.replace("/", os.sep))))
+            if vault and os.path.isdir(vault):
+                candidates.append(("vault_stripped", os.path.join(vault, stripped.replace("/", os.sep))))
     return candidates
 
 
-def _first_existing(raw_path, repo_root):
+def _first_existing(raw_path, repo_root, vault_name=None):
     """返回 (是否存在, 命中基准名, 命中的绝对路径)。"""
-    for basis, abs_path in _resolve_candidates(raw_path, repo_root):
+    for basis, abs_path in _resolve_candidates(raw_path, repo_root, vault_name):
         if os.path.exists(abs_path):
             return True, basis, abs_path
     return False, None, None
@@ -190,6 +225,11 @@ def detect(workspace=None, repo_root=None, limit=10):
     all_ids = {m["id"] for m in all_mem}
     name_map = _node_name_map(nodes)
 
+    # v3.16.1：路径正则与 vault 名改为运行时解析（path-free）
+    top_dirs = _repo_top_dirs(repo_root)
+    vault_name = _vault_name()
+    path_re = _path_re(top_dirs)
+
     state = {
         "meta": {
             "workspace": workspace or "(current)",
@@ -219,7 +259,7 @@ def detect(workspace=None, repo_root=None, limit=10):
     basis_drift = []            # 命中非 repo_root 基准的条目（口径问题，非内容过期）
     for m in active:
         content = m.get("content") or ""
-        for match in PATH_RE.finditer(content):
+        for match in path_re.finditer(content):
             raw = match.group(0)
             if PLACEHOLDER_RE.search(raw):
                 # 占位符不算过期，但计入「写法异常」，交由人判断
@@ -228,7 +268,7 @@ def detect(workspace=None, repo_root=None, limit=10):
                     "verdict": "写法含占位符，非真实路径",
                 })
                 continue
-            exists, basis, abs_path = _first_existing(raw, repo_root)
+            exists, basis, abs_path = _first_existing(raw, repo_root, vault_name)
             if exists:
                 basis_counter[basis] += 1
                 if basis != "repo_root":
@@ -238,7 +278,8 @@ def detect(workspace=None, repo_root=None, limit=10):
                     })
                 continue
             reason = "not_found"
-            if "//" in raw or re.search(r"^(本地知识库v1/)+本地知识库v1/", raw):
+            if "//" in raw or (vault_name and re.search(
+                    r"^(?:" + re.escape(vault_name) + r"/)+" + re.escape(vault_name) + r"/", raw)):
                 reason = "malformed_path"
             state["stale"]["stale_path"].append({
                 "memory_id": m["id"], "path": raw, "reason": reason,
@@ -314,11 +355,11 @@ def detect(workspace=None, repo_root=None, limit=10):
         content = m.get("content") or ""
         if not DELIVERY_RE.search(content):
             continue
-        for match in PATH_RE.finditer(content):
+        for match in path_re.finditer(content):
             raw = match.group(0)
             if PLACEHOLDER_RE.search(raw):
                 continue
-            exists, _basis, _abs = _first_existing(raw, repo_root)
+            exists, _basis, _abs = _first_existing(raw, repo_root, vault_name)
             if not exists:
                 state["missing"]["missing_file"].append({
                     "memory_id": m["id"], "path": raw,

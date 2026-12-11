@@ -1,13 +1,13 @@
 ---
 name: super-brain
-version: v3.16.0
-released: 2026-12-05
+version: v3.16.1
+released: 2026-12-11
 author: A1m1ng777888
 license: MIT
 description: "Super Brain 超脑 —— 跨会话长期记忆与认知增强系统。能力：语义检索记忆（中文/错别字容错）、记忆入库与意图分类、知识图谱、纠缠场关联挖掘、推理总结、健康自检。何时加载：对话开始时召回相关历史；用户说「之前/上次/那个/我们聊过」；用户分享偏好、决策、目标需要入库；需要找关联概念或做总结推理；阶段任务收尾做健检。关键词：超脑、记忆、记忆库、召回、入库、图谱、纠缠、推理、自检。"
 ---
 
-# Super Brain (超脑) — 认知增强技能 v3.16.0
+# Super Brain (超脑) — 认知增强技能 v3.16.1
 
 ## 概述
 
@@ -298,7 +298,7 @@ Persona workspace 是 AI 助手的**常驻身份记忆层**——跨项目始终
 
 > 来源：AOCI-CODE 的 "the model owns semantics, not filenames, paths, AST branches, templates"
 > 与「程序只做治理」硬边界（`spec/public/aoci-object-fras-v2.txt`）。
-> 调研全文见 `本地知识库v1/调研笔记/AOCI-CODE深度研究_20261020.md`。
+> 调研全文见作者本地知识库的 `调研笔记/AOCI-CODE深度研究_20261020.md`。
 
 **分工铁律：语义归模型，治理归程序。两者不得越界。**
 
@@ -914,7 +914,7 @@ input_schema:
 | **v3.9.8** | **2026-08-06** | **mattpocock 纪律库吸收（四项升级）：** ① **decompose 曳光弹切片规格**（借鉴 to-tickets）——`_build_subtask` 新增 `blocking_edges`（阻塞边声明，默认空=可立即启动）+ `context_window_fit`（`_estimate_context_fit` 估算切片是否单个全新上下文窗口装下，超预算/含多独立要求→建议再拆）；`decompose_task` 新增 `slices` 汇总 + `wide_refactor` 检测（`detect_wide_refactor`——改名/类型替换/目录重组等波及全库的机械变更→expand-contract 三步序列，不做曳光弹）。② **frontier 拷问法升级反向采访**（借鉴 grilling）——设计树按 rounds 工作、每轮问整片 frontier、每问编号+附推荐答案、事实是 Agent 的活决策是用户的活、frontier 清空才动手。③ **新增 domain 项目术语表**（借鉴 CONTEXT.md 共享语言）——新模块 `sb_domain.py`，术语只存词汇定义零实现细节、当刻即写、歧义标记消解、可导出 CONTEXT.md；CLI：`domain add/get/list/remove/ambiguity/ambiguities/export/stats`。④ **双轴 code-review 固化**（借鉴 code-review）——新增 `references/review-guide.md`：Standards×Spec 并行子 agent 不合并、Fowler 12 坏味道基线全文（供注入 prompt）、repo overrides 规则、GLM-5.2 审阅实验 6 种系统性缺陷模式沉淀。新增 `test_v38.py`(35 项)。313 项回归零失败（49+71+92+36+7+8+15+35）。 |
 | **v3.9.7** | **2026-07-24** | **自动触发断裂链修复：** ① 修复 `write_json` 无返回值 → `mark_search_done` 每次打印假"写入失败"警告（v3.9.5 回归）② 修复跨会话硬步骤死锁——过期窗口 / 从未检索场景改为自动重置计时器并放行，而非 `exit 2` 拦截，消除跨会话自动入库静默丢失。270 项回归零失败（15+36+49+71+92+7）。|
 | **v3.9.6** | **2026-07-20** | **自检评分优化（消除振荡式扣分）：** ① 阈值调整：gating_flood ratio 0.40→0.70（密集使用场景不再误报）、duplicates simhash 0.75→0.85（跨会话项目描述不再误标）、--fix 自动合并 0.95→0.85（与检测阈值对齐）② 默认值补全：TYPE_DEFAULTS["task"] 新增 task_status="active"，新 task 天然不触发 completeness 误报 ③ completeness 白名单扩展：排除列表 +active/in_progress/pending ④ VERSION 3.9.5→3.9.6 ⑤ 自动化升级：skip 旧 maintenance/cleanup 脚本路径，改为 selfcheck --fix + 自动 demote + 自动归档 ⑥ 测试适配：177 项回归零失败（49+92+36）。|
-| **v3.9.5** | **2026-07-17** | **P1+P2 系统性修复（五维度审阅完整闭环）：** ① P1-5 硬步骤门控加固：`_hardstep_save` 改 `write_json` 原子写 + 未来时间戳拒绝 + overrides 环形截断(200 条) ② P2-10 策略下沉：`enforce_hard_step_guard`/`mark_search_done` 从 `superbrain.py` 移到 `sb_gating.py`（门控策略归领域层） ③ P1-6 并发写治理：`write_json` tmp 名加 `os.getpid()` ④ P1-7 token_roi XSS：`html.escape` 转义 `content_preview`/`category`/`recommendation` ⑤ P2-9 warmup 常量共享：`WARMUP_MEMORY_THRESHOLD=15/WARMUP_SESSION_THRESHOLD=3` 移至 `sb_core.py`，`sb_reasoning`/`sb_entanglement` 统一 import ⑥ P2-11 读路径写副作用：`sb_memory.search update_access_stats` 默认 `False` ⑦ P1-8 关键路径补测：新增 `test_p1.py`(15 项)——硬步骤 exit 2/损坏 JSON 恢复/persona 双层/RRF 融合/二进制防护 ⑧ P2-12 分层依赖注释 ⑨ P2-13 发布面收尾：SKILL.md「本地知识库v1」→ 通用值、`prepublish TARGET_FILES 20` 项、dashboard CDN 降级。278 项回归零失败（49+71+92+36+7+8+15）。 |
+| **v3.9.5** | **2026-07-17** | **P1+P2 系统性修复（五维度审阅完整闭环）：** ① P1-5 硬步骤门控加固：`_hardstep_save` 改 `write_json` 原子写 + 未来时间戳拒绝 + overrides 环形截断(200 条) ② P2-10 策略下沉：`enforce_hard_step_guard`/`mark_search_done` 从 `superbrain.py` 移到 `sb_gating.py`（门控策略归领域层） ③ P1-6 并发写治理：`write_json` tmp 名加 `os.getpid()` ④ P1-7 token_roi XSS：`html.escape` 转义 `content_preview`/`category`/`recommendation` ⑤ P2-9 warmup 常量共享：`WARMUP_MEMORY_THRESHOLD=15/WARMUP_SESSION_THRESHOLD=3` 移至 `sb_core.py`，`sb_reasoning`/`sb_entanglement` 统一 import ⑥ P2-11 读路径写副作用：`sb_memory.search update_access_stats` 默认 `False` ⑦ P1-8 关键路径补测：新增 `test_p1.py`(15 项)——硬步骤 exit 2/损坏 JSON 恢复/persona 双层/RRF 融合/二进制防护 ⑧ P2-12 分层依赖注释 ⑨ P2-13 发布面收尾：SKILL.md 作者库名 → 通用值、`prepublish TARGET_FILES 20` 项、dashboard CDN 降级。278 项回归零失败（49+71+92+36+7+8+15）。 |
 | **v3.9.4** | **2026-07-17** | **P0 性能与安全修复（五维度审阅驱动）：** ① 搜索热路径 O(n²·terms) 退化修复：`sb_search.py` 预建 IDF 文档频率表（`_tfidf_cosine_precomputed`）+ `fuzzy_match` 长度差预筛（编辑距离下界剪枝，放在 substring 快速路径之后不误杀）。n=500 实测从 21s 降至 0.6s（35 倍），n=174 从 2.8s 降至 0.19s（15 倍）。② 零成本索引自动维护：`sb_longterm.py` 新增 `_ensure_fresh_index()`——缺失/陈旧/计数不符时自动重建；`zero_cost_retrieve` 首次含重建 1.4s，后续 **10ms**（含 keyword_index 11936 tokens 候选过滤）。③ 测试文件强制数据目录隔离：`test_v2.py`/`test_v36.py` 在 `from sb_core import` 前强制 `os.environ["SUPERBRAIN_DATA_DIR"] = mkdtemp`；`sb_orchestrator.py:1727` 内嵌测试硬编码路径→`get_workspace_dir`。④ P1-4 版本号单一来源：`sb_core.py` 新增 `VERSION` 常量，`superbrain.py` 三处兜底统一引用。263 项回归零失败（49+71+92+36+7+8）。 |
 | **v3.8.5** | **2026-07-14** | **脱敏脚本加固（surgical 修补）：** 由 Tabbit Pro GLM-5.2 外部安全审阅发现并实跑验证 `prepublish_strip_local_paths.py` 的 `VAULT_ASSIGN_RE` 行尾 `$` 锚在尾部注释场景静默失配、fall-through 到 `DRIVE_PATH_RE` 降级为裸串 `~/ObsidianVault`（丢 `os.path.expanduser`，Windows 上 `~` 不展开）；`DRIVE_PATH_RE` 仅覆盖 Windows 盘符、漏 Unix 主目录路径（`/home/xxx` 等）；`file:///E:/` 盘符被误伤。修复：`VAULT_ASSIGN_RE` 允许可选尾注释 + 替换保留缩进；`DRIVE_PATH_RE` 负向后行断言排除 `/`；新增 `UNIX_HOME_RE` 覆盖 Unix 路径。新增 `test_prepublish_strip.py` 8 项 unittest 回归。纯标准库零依赖、不改默认行为。strip 8/8 回归全过，核心套件 4/5 通过（test_superbrain 的 `total==5` 为与实时记忆数耦合的既有脆弱断言、与本补丁无关）。 |
 | **v3.8.4** | **2026-07-14** | **检索融合加固（surgical 修补）：** 由 Tabbit Pro GLM-5.2 外部算法逻辑审阅发现 `sb_search.py` 的 `expanded_score` 用 `len(expanded_tokens) > len(query_tokens)`（set-vs-list）误判「扩展是否发生」——query 含重复 token 时两长度拉平，即使词网真扩展新 token，条件也为 False，第六路信号静默关闭。修复：记录 `base_token_count`（去重基数），改以 `len(expanded_tokens) > base_token_count`（set-vs-set）判断。新增确定性回归测试（重复 token 查询 + 仅含扩展 token 的记忆，旧逻辑漏召回/修复后召回）。纯标准库零依赖、不改默认输出。254/254 + 1 项回归全过，零回归。 |

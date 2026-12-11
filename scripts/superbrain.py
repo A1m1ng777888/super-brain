@@ -76,7 +76,8 @@ from sb_core import (
     load_config, save_config, ensure_workspace, list_workspaces,
     switch_workspace, print_json, print_table, get_timestamp,
     DEFAULT_DATA_DIR, get_persona_workspace_dir,
-    read_persona_memories, write_persona_memories
+    read_persona_memories, write_persona_memories,
+    CorruptStoreError
 )
 from sb_memory import (
     add_memory, get_memory, list_memories, update_memory, delete_memory,
@@ -277,7 +278,8 @@ def cmd_memory_search(args):
     # 2026-08 后创建的记忆 access_count 恒为 0（v3.11.2 仅做了断裂
     # 时点止损）。此处恢复 CLI+MCP 两条用户路径的计数；评测器走进程内
     # sb_memory.search() 默认 False，统计不被污染。
-    results = search(args.query, limit=args.limit, update_access_stats=True)
+    results = search(args.query, limit=args.limit, update_access_stats=True,
+                     include_expired=getattr(args, "include_expired", False))
     if not results:
         print("No matching memories found.")
         return
@@ -1476,6 +1478,8 @@ def build_parser():
     sp.add_argument("query", help="Search query")
     sp.add_argument("--limit", type=int, default=10, help="Max results")
     sp.add_argument("--min-score", type=float, help="Minimum score filter (v2.1.0)")
+    sp.add_argument("--include-expired", action="store_true",
+                    help="v3.16.1: 历史模式——不过滤已过期/尚未生效的记录（默认排除）")
     sp.set_defaults(func=cmd_memory_search)
 
     # memory update
@@ -2168,7 +2172,17 @@ def main():
 
     # v3.15（2026-10-20）：让子命令可通过返回值控制退出码——drift 用它表达「存在漂移」。
     # 其余命令均返回 None，`or 0` 兜底为 0，行为与改动前完全一致。
-    sys.exit(args.func(args) or 0)
+    #
+    # v3.16.1 (SB-03)：存储损坏必须以非零退出码失败，且不能被任何 catch-all
+    # 吞掉。原版损坏后追加仍返回 0，调用方以为写入成功。
+    try:
+        sys.exit(args.func(args) or 0)
+    except CorruptStoreError as e:
+        print(f"✗ 存储损坏，已拒绝写入：{e.path}", file=sys.stderr)
+        print(f"  原因：{e.reason}", file=sys.stderr)
+        print("  主文件未被改动。修复 JSON 后重试，或删除该文件让超脑重新初始化。",
+              file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

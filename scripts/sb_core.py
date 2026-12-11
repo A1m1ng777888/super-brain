@@ -24,9 +24,10 @@ DEFAULT_DATA_DIR = os.path.expanduser(
 # v3.9.4: 单一版本号来源（修复 DEFAULT_CONFIG/三处兜底四处漂移的审阅 P1-4）
 # v3.13.0: 同步 bump（此前停留在 3.12.1，落后 SKILL.md 三个小版本）
 # v3.15.0: 漂移四态 + 语义/治理分工 + 截断根因修复
-VERSION = "3.16.0"
+# v3.16.1: 并发写丢失 / persona 锁错位 / 损坏静默清库 / 去重吞更正 / 时效未过滤
+VERSION = "3.16.1"
 # v3.13.1: 发布日期同样单点化（此前 `version` 子命令硬编码 2026-08-06，随版本一起漂移）
-RELEASE_DATE = "2026-12-05"
+RELEASE_DATE = "2026-12-11"
 
 # v3.9.5 P2-9: warmup 常量统一来源（消除 sb_reasoning/sb_entanglement 重复定义）
 WARMUP_MEMORY_THRESHOLD = 15
@@ -171,6 +172,20 @@ def resolve_workspace():
     return config.get("current_workspace", "default")
 
 
+def _resolve_persona_dir():
+    """纯路径解析 persona 目录——不建目录、不建文件。
+
+    锁获取前必须无副作用（与 workspace_lock 同一约束）：多进程首写同一新
+    persona 库时，若在持锁前就 os.replace 初始化文件，会撞 WinError 5。
+    """
+    config = load_config()
+    persona_path = config.get("persona_workspace_path")
+    if persona_path:
+        return persona_path
+    data_dir = config.get("data_dir", DEFAULT_DATA_DIR)
+    return os.path.join(data_dir, "workspaces", "persona")
+
+
 def get_persona_workspace_dir():
     """v3.8.0: 获取 persona workspace 目录（常驻身份记忆层）。
 
@@ -185,9 +200,8 @@ def get_persona_workspace_dir():
     Returns:
         str: persona workspace 的绝对路径
     """
-    config = load_config()
-    persona_path = config.get("persona_workspace_path")
-    if persona_path:
+    persona_path = _resolve_persona_dir()
+    if load_config().get("persona_workspace_path"):
         # 用户显式配置了路径（如本地知识库下）
         ensure_dir(persona_path)
         # 确保数据文件存在
@@ -209,23 +223,32 @@ def get_persona_workspace_dir():
             })
         return persona_path
     # 默认 fallback：在标准 workspaces 目录下建 persona
-    data_dir = config.get("data_dir", DEFAULT_DATA_DIR)
-    return os.path.join(data_dir, "workspaces", "persona")
+    return persona_path
 
 
-def read_persona_memories():
+def read_persona_memories(strict=False):
     """v3.8.0: 读取 persona workspace 的全部记忆。
 
     用于双层召回——search()/get_context() 在搜 project workspace 后，
     再搜 persona workspace，合并去重。
 
+    v3.16.1 (SB-03)：与 read_memories 对齐——文件存在但解析失败时
+    **必须生成损坏副本**（原版 persona 层静默返回 []，且不留副本，
+    损坏后追加会静默清库）。读路径不再创建目录与文件（SB-04）。
+    strict=True 时损坏直接抛 CorruptStoreError（写事务用）。
+
     Returns:
         list: persona 记忆列表，若 persona workspace 不存在或空则返回 []
     """
-    persona_dir = get_persona_workspace_dir()
+    persona_dir = _resolve_persona_dir()
     memories_path = os.path.join(persona_dir, "memories.json")
+    if strict:
+        data = read_json_strict(memories_path)
+        return [] if data is None else data
     data = read_json(memories_path)
     if data is None:
+        if os.path.exists(memories_path):
+            _backup_corrupt(memories_path, "memories_corrupt_backup")
         return []
     return data
 
@@ -309,8 +332,41 @@ def switch_workspace(name):
     return name
 
 
+class CorruptStoreError(RuntimeError):
+    """存储文件存在但不可解析（截断 / 非法编码 / 权限错误）。
+
+    v3.16.1 (SB-03)：原版 read_json 用同一个 None 表示「文件不存在」和
+    「解析失败」，上层拿到 None 当空列表继续写，直接把损坏文件覆盖成
+    只剩新记录——静默清库。写事务必须拒绝继续，由 CLI 返回非零退出码。
+    """
+
+    def __init__(self, path, reason):
+        super().__init__(f"corrupt store: {path} ({reason})")
+        self.path = path
+        self.reason = reason
+
+
+def _backup_corrupt(path, prefix):
+    """把损坏文件复制一份留证，返回备份路径（失败返回 None）。"""
+    import shutil
+    backup_name = f"{prefix}_{int(time.time())}.json"
+    backup_path = os.path.join(os.path.dirname(path), backup_name)
+    try:
+        shutil.copy2(path, backup_path)
+    except (IOError, OSError) as e:
+        print(f"  ⚠ 损坏副本生成失败 {path}: {e}", file=sys.stderr)
+        return None
+    print(f"  ⚠ 检测到损坏文件，已备份为 {backup_name}（原文件未改动）",
+          file=sys.stderr)
+    return backup_path
+
+
 def read_json(path):
-    """Read JSON file safely."""
+    """Read JSON file safely.（宽松版：缺失与损坏都返回 None）
+
+    保留原语义供只读路径使用（search / list / stats / selfcheck / dashboard）。
+    **写事务不要用它**——必须用 read_json_strict 区分缺失与损坏。
+    """
     if not os.path.exists(path):
         return None
     try:
@@ -322,6 +378,29 @@ def read_json(path):
         # v3.9.5 P1-8: 增捕 UnicodeDecodeError — 二进制/非 UTF-8 文件先前直接崩溃
         print(f"  ⚠ read_json: failed to parse {path}: {e}", file=sys.stderr)
         return None
+
+
+def read_json_strict(path, retries=3, retry_delay=0.05):
+    """严格读：只有「文件不存在」返回 None，其余异常一律抛 CorruptStoreError。
+
+    v3.16.1 (SB-03)。OSError 走有限重试——Windows 上并发读者持句柄会让读
+    短暂失败，重试后仍失败才判定为不可用，避免把瞬时争用误判成损坏。
+    """
+    if not os.path.exists(path):
+        return None
+    last_err = None
+    for attempt in range(retries):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            # 内容本身坏了，重试无意义
+            raise CorruptStoreError(path, f"parse failed: {e}") from e
+        except (IOError, OSError) as e:
+            last_err = e
+            if attempt < retries - 1:
+                time.sleep(retry_delay)
+    raise CorruptStoreError(path, f"io error after {retries} attempts: {last_err}")
 
 
 def write_json(path, data):
@@ -438,22 +517,23 @@ def _release_os_lock(f):
 
 
 @contextmanager
-def workspace_lock(workspace=None):
-    """workspace 级跨进程写锁（可重入）。
+def _dir_lock(target_dir):
+    """按**实际目标目录**加跨进程写锁（可重入）——锁与写入目标必须一致。
 
-    用法：在「读→改→写」完整事务的写函数外层包 with workspace_lock(ws): ...
-    锁文件：workspaces/<ws>/.write.lock（空文件，仅承载锁语义，不入备份）。
-    阻塞等待其他进程释放——写入操作都是重要语义，不设超时放弃。
-    注意：persona workspace 与 project workspace 是两把不同的锁，
-    单一命令内按固定顺序获取（project → persona）即无死锁风险。
+    v3.16.1 (SB-02)：原版只有 workspace_lock(workspace)，锁目录由调用方传入的
+    workspace 名推导；而 persona 分支写的是 get_persona_workspace_dir() 指向的
+    另一个目录。两个调用方（CLI 传 persona=True / 适配器传 workspace="persona"）
+    最终写同一份文件却锁不同目录 → 并发写丢失。修法：锁按规范化后的实际目标
+    目录选取，与调用方怎么传参无关。
+
+    锁文件：<target_dir>/.write.lock（空文件，仅承载锁语义，不入备份）。
+    阻塞等待其他进程释放——写入都是重要语义，不设超时放弃。
     """
-    ws_dir = get_workspace_dir(workspace)
-    # 注意：这里只用 get_workspace_dir + ensure_dir 解析路径并建目录，
-    # 不能调 ensure_workspace()——它会写 meta.json 等初始化文件，而此刻锁
-    # 尚未持有，多进程首写同一新 workspace 时 os.replace 会撞 WinError 5。
-    # meta/memories 的初始化留给事务函数内部的 read_memories（那时已持锁）。
-    ensure_dir(ws_dir)
-    key = str(ws_dir)
+    # 注意：这里只用 ensure_dir 建目录，不能在此初始化 meta/memories——
+    # 此刻锁尚未持有，多进程首写同一新库时 os.replace 会撞 WinError 5。
+    # 初始化留给事务函数内部的 read_memories（那时已持锁）。
+    ensure_dir(target_dir)
+    key = str(target_dir)
 
     with _write_lock_state_mutex:
         depth = _write_lock_depth.get(key, 0)
@@ -468,7 +548,7 @@ def workspace_lock(workspace=None):
                 _write_lock_depth[key] -= 1
         return
 
-    lock_path = os.path.join(ws_dir, ".write.lock")
+    lock_path = os.path.join(target_dir, ".write.lock")
     f = open(lock_path, "a+")
     try:
         _acquire_os_lock(f)
@@ -484,22 +564,51 @@ def workspace_lock(workspace=None):
         f.close()
 
 
-def read_memories(workspace=None):
-    """Read all memories from workspace."""
+@contextmanager
+def workspace_lock(workspace=None):
+    """project workspace 级跨进程写锁（可重入）。
+
+    用法：在「读→改→写」完整事务的写函数外层包 with workspace_lock(ws): ...
+    注意：persona 层请用 persona_lock()——两者锁的是不同目录，
+    单一命令内按固定顺序获取（project → persona）即无死锁风险。
+    """
+    with _dir_lock(get_workspace_dir(workspace)):
+        yield
+
+
+@contextmanager
+def persona_lock():
+    """persona 层跨进程写锁（可重入）。
+
+    v3.16.1 (SB-02)：锁目录取 _resolve_persona_dir()——即 config 里
+    persona_workspace_path 指向的真实目录，与 project workspace 无关。
+    纯路径解析、无副作用，持锁前不创建任何数据文件。
+    """
+    with _dir_lock(_resolve_persona_dir()):
+        yield
+
+
+def read_memories(workspace=None, strict=False):
+    """Read all memories from workspace.
+
+    strict=False（默认，只读路径）：损坏时备份 + 返回 []，行为与 v3.16.0 一致。
+    strict=True（写事务必须用）：损坏时抛 CorruptStoreError，**拒绝继续**。
+    v3.16.1 (SB-03)：写路径拿 [] 继续写 = 静默清库，必须由调用方显式失败。
+    """
     ws_dir = ensure_workspace(workspace)
     path = os.path.join(ws_dir, "memories.json")
+    if strict:
+        data = read_json_strict(path)
+        return [] if data is None else data
     data = read_json(path)
     if data is None:
         if os.path.exists(path):
             # v3.4.3 fix: file exists but JSON is corrupt — do NOT return []
             # Returning [] would cause write_memories to overwrite and lose data.
             # Instead, back up the corrupt file and return [] only after backup.
-            import shutil, time
-            backup_name = f"memories_corrupt_backup_{int(time.time())}.json"
-            backup_path = os.path.join(ws_dir, backup_name)
-            shutil.copy2(path, backup_path)
-            print(f"  ⚠ read_memories: JSON corrupt — backed up to {backup_name}", file=sys.stderr)
-            print(f"  ⚠ read_memories: returning empty list (corrupt file backed up, not deleted)", file=sys.stderr)
+            _backup_corrupt(path, "memories_corrupt_backup")
+            print("  ⚠ read_memories: 返回空列表（损坏文件已备份，未删除）",
+                  file=sys.stderr)
         return []
     return data
 
@@ -517,6 +626,37 @@ def write_memories(memories, workspace=None):
         write_json(meta_path, meta)
     except Exception as e:
         print(f"  ⚠ write_memories: meta update failed: {e}", file=sys.stderr)
+
+
+def bump_access_stats(mem_ids, workspace=None):
+    """在锁内重读最新数组，只合并命中 ID 的访问计数（SB-01 修复）。
+
+    v3.16.1：原版 search() 在**检索开始时**读到的旧数组上改 access_count，
+    结束时整数组写回。检索期间其他进程新增的记忆会被这次写回抹掉
+    （实测复现：seed 保留、并发新增丢失）。修法：
+      1. 持锁后**重新读盘**，拿到包含并发新增的最新数组；
+      2. 只按 ID 改 access_count / last_accessed，不碰其他字段；
+      3. 命中 ID 已不存在（并发删除/归档）则跳过，绝不复活旧内容。
+    读路径本身仍无锁——检索不加排他锁，只把「回写」这一个小事务锁住。
+
+    Returns:
+        int: 实际更新的条数
+    """
+    if not mem_ids:
+        return 0
+    ids = set(mem_ids)
+    with _dir_lock(get_workspace_dir(workspace)):
+        memories = read_memories(workspace, strict=True)
+        now_ts = get_timestamp()
+        updated = 0
+        for m in memories:
+            if m.get("id") in ids:
+                m["access_count"] = m.get("access_count", 0) + 1
+                m["last_accessed"] = now_ts
+                updated += 1
+        if updated:
+            write_memories(memories, workspace)
+        return updated
 
 
 def read_graph(workspace=None):

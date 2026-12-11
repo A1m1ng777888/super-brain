@@ -1,5 +1,122 @@
 # Changelog — Super Brain 超脑
 
+## v3.16.1 (2026-12-11) — 修复：并发写丢失 / persona 锁错位 / 损坏静默清库 / 去重吞更正 / 时效未过滤
+
+来源：《Super-Brain v3.16.0 开发者审计报告》SB-01/02/03/05/06。本机逐条复现后修复。
+SB-04（零宽字符分叉）与 SB-05 原始样本在本机未复现，SB-05 仍按机制加固。
+
+### SB-01 · 搜索访问统计回写覆盖并发新增（P0，已复现）
+
+`search()` 在检索开始时读到的旧数组上改 `access_count`，结束时整数组写回；
+检索期间其他进程新增的记忆被这次写回抹掉。报告附录脚本在本机实测
+`seed retained: True / new write retained: False`。
+
+**修法**：新增 `sb_core.bump_access_stats(mem_ids, workspace)`——持锁后**重读磁盘**
+最新数组，只按 ID 合并 `access_count` / `last_accessed`，命中 ID 已不存在则跳过
+（不复活已删除/归档记录）。`sb_memory.search()` 改调它。
+
+**没有采纳报告建议的「给 search 加排他锁」**：那会让每次检索去等一次 3.5MB 文件
+的写入，把读路径拖成串行。现在读路径仍无锁，只把「回写」这一个小事务锁住。
+
+验收：附录脚本两行均翻为 `True`。
+
+### SB-02 · persona 写锁与实际存储文件不一致（P0，已复现）
+
+`_write_locked` 一律 `workspace_lock(kwargs["workspace"])`，而 persona 分支写的是
+`get_persona_workspace_dir()` 指向的另一个目录——CLI 传 `persona=True`、适配器传
+`workspace="persona"`，写同一份文件却锁不同目录。物证：`super-brain-persona/` 下
+没有 `.write.lock`，而所有 project workspace 都有。
+
+**修法**：锁按**实际目标目录**选取。`sb_core` 新增 `_dir_lock(target_dir)` 与
+`persona_lock()`（锁 `_resolve_persona_dir()`，纯路径解析、持锁前无副作用）；
+`_write_locked` 见 `persona=True` 走 `persona_lock()`。
+
+验收：不同 cwd 两进程并发写同一 persona，三条写入全部保留。
+
+### SB-03 · 解析失败被当成空库（P0，已复现）
+
+`read_json` 用同一个 `None` 表示「文件不存在」和「解析失败」，上层拿 `[]` 继续写，
+把损坏文件覆盖成只剩新记录。persona 层连损坏副本都不生成。
+
+**修法**：
+- 新增 `sb_core.CorruptStoreError` 与 `read_json_strict()`（只有「不存在」返回 None；
+  OSError 走 3 次有限重试，避免把 Windows 瞬时句柄争用误判成损坏）。
+- `read_memories(workspace, strict=False)` / `read_persona_memories(strict=False)`：
+  只读路径保持原行为（备份 + 返回 []），**写事务一律 strict=True**。
+- persona 层损坏也生成副本。
+- CLI `main()` 捕获 `CorruptStoreError` → stderr 提示 + 退出码 2。
+
+验收：注入截断 JSON 后写入被拒，主文件字节不变；CLI rc=2。
+
+### SB-05 · 近似去重吞掉数值更正（P1，本机未复现但机制成立）
+
+原版 dedupe 在处理 `replaces` 之前就提前 return；且仅凭 SimHash ≥ 0.95 判重。
+本机实测报告样本 sim=0.938 未触发，但单字数值改动在长文本上可能越过阈值。
+
+**修法**：
+- 显式 `replaces` 时**不做**幂等跳过。
+- 新增 `_critical_signature()`：抽取数字/日期/版本/比例/否定词，签名不同即视为
+  内容不等价，不许当重复跳过（相似度只用于提示差异）。
+- 去重额外要求 `type` 一致。
+
+验收：30集→31集落盘；相同内容重试仍幂等；显式 replaces 不被吞且旧记录标 superseded。
+
+### SB-06 · 决策更新、过期与未来生效（P1，已复现）
+
+原版对过期记录只 ×0.85 降权、对 `valid_from` 在未来的记录完全不处理。
+实测 2020 年过期的结论仍排第一、2099 年才生效的记录也排第一。
+
+**修法**：`search()` 默认在**排序前过滤**已过期与尚未生效的记录；
+新增 `include_expired=False` 参数与 CLI `--include-expired`（历史模式仍走 ×0.85 降权）。
+
+### 附带修复
+
+`read_persona_memories()` 读路径不再创建目录与文件——原版查询一个不存在的
+persona 目录会顺手建出空库（本机 `workspaces/persona/` 就是这样来的空诱饵）。
+
+### 发布面脱敏（v3.16.1 补做）
+
+发布前审计发现 11 项阻断，其中 10 项是**既有泄露**——v3.15.0 / v3.15.1 已带着
+作者私有知识库的目录结构上线（`sb_drift.py` 硬编码 `REPO_TOP_DIRS` 与 vault 目录名，
+SKILL.md / CHANGELOG 正文引用真实库名）。`sb_drift.py:173` 自己的注释写着
+「不硬编码任何作者路径——发布物必须 path-free」，实现却没做到。
+
+**修法**：
+- `sb_drift.py`：顶级目录名改为**运行时从 repo_root 自动发现**（`_repo_top_dirs()`，
+  可用 `config.drift.repo_top_dirs` 覆盖）；vault 名取自 `config.obsidian_vault_path`
+  的 basename（`_vault_name()`）；`PATH_RE` 改为按需构造的 `_path_re(top_dirs)`，
+  扫不到目录时退化为永不匹配的正则（路径检查整体跳过，不产生假阳性）。
+- SKILL.md / CHANGELOG 正文的真实库名改为中性表述。
+
+**行为影响**（作者主工作空间实测，改造前后对比）：四态计数全部一致，
+仅 `missing.missing_file` 由 0 变 1——自动发现比原硬编码列表多覆盖了 23 个目录，
+新抓到一条 `results/EXEC_v2_emoji重绘汇总.md`。该文件实际存在于子项目目录下，
+四种基准都够不到，属**建议项误报**（verdict 本就写「待人工确认」）。
+若要消除，用 `config.drift.repo_top_dirs` 收窄目录列表即可。
+
+### 回归
+
+
+| 测试 | 结果 |
+|---|---|
+| 新增验收脚本（SB-01/02/03/05/06 + CLI 退出码） | 19/19 通过 |
+| 上游 `test_superbrain.py` | 49/49 |
+| 上游 `test_p1.py` | 23/23 |
+| 上游 `test_concurrent_writes.py` | 加锁组 18/18 保留，无锁对照丢 1 |
+| `test_v36.py` / `test_consolidate.py` / `test_graph_build.py` | 41/41 / 26/26 / 18/18 |
+| `test_relative_gating.py` | 15/15（夹具写死 2026-08 绝对日期导致 T4 恒定失败，已改为相对日期） |
+| 作者主工作空间真实库（1832 条）端到端检索 | ID 集合零丢失 |
+
+### 未处理
+
+- SB-07（无关中文查询返回满页候选）：需要带人工标注的独立中文测试集才能定阈值，
+  盲调会伤召回。本轮不动。
+- SB-08（置信度误作用户确认）：本机 MCP 通道不传 confidence（CLI 默认 0.8 → inferred），
+  不成立；引擎层 `confidence ≥ 0.9 → user_statement` 的规则未改。
+- SB-09（同名项目互相可见）：改 `resolve_workspace()` 会给现有项目换库名，
+  需先绑定旧工作区名称并核对 ID 集合，本轮不动。
+- SB-10（备份/运维缺口）：真实库 `backups/` 无定期快照，建议单独排期。
+
 ## v3.16.0 (2026-12-05) — 新增：原始 BM25 标定通道；R5-a 绝对下限方案被实测否决
 
 ### 新增 — `sb_search.search_memories_raw()`
@@ -153,7 +270,7 @@ STALE 回到 8；带 `--repo-root` 的显式路径行为不变。
    实测长度 × 防错词分布：0–60 字区 5.2%，400–1000 字区 62.3%，1000+ 字区 89.1%。
    结论：长度不可作质量判据。
 2. **单基准路径判定有 46% 假阳性。** 只用仓库根基准时 13 条判「文件丢失」，
-   四基准交叉后降到 7 条，6 条是路径记法不统一（如 `本地知识库v1/工具与产物/x`
+   四基准交叉后降到 7 条，6 条是路径记法不统一（如 `<vault>/<工具目录>/x`
    实际在仓库根）。**工具失败 ≠ 被测对象失败。**
 3. **`confidence` 字段无区分度。** 992 条 active 中 median 0.9、min 0.6、仅 1 条 < 0.7。
    判记忆可信度只能看 `provenance`，不能看 `confidence`。

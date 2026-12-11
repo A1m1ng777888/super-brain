@@ -21,7 +21,7 @@ from sb_core import (
     read_graph, write_graph, update_meta, print_json, print_table,
     ensure_workspace, load_config, read_json, write_json, get_workspace_dir,
     read_persona_memories, write_persona_memories, get_persona_workspace_dir,
-    workspace_lock
+    workspace_lock, persona_lock, bump_access_stats, CorruptStoreError
 )
 from sb_search import (
     simhash, search_memories, find_duplicates,
@@ -35,15 +35,24 @@ from sb_forgetting import compute_project_stats, get_memory_weight
 
 
 def _write_locked(func):
-    """写事务装饰器：把整个 read→modify→write 序列包进跨进程 workspace 锁。
+    """写事务装饰器：把整个 read→modify→write 序列包进跨进程锁。
 
     2026-08-30 并发安全修复：DSH / WorkBuddy / tdai-memory 三客户端并发写同一份库时，
     原子写只防文件损坏，防不了 lost update。锁必须覆盖完整事务（读→改→写），
     因此挂在事务函数层而非 write_json 层。锁进程内可重入（auto_store→add_memory
     嵌套安全）。要求 workspace 以 kwargs 传递（现有全部调用方均如此）。
+
+    v3.16.1 (SB-02)：锁按**实际写入目标**选取，而不是按调用方传参。
+    原版一律 workspace_lock(kwargs["workspace"])，而 persona=True 分支写的是
+    get_persona_workspace_dir() 指向的另一个目录——CLI 传 persona=True、
+    适配器传 workspace="persona"，两者写同一份文件却锁不同目录，并发写丢失。
+    现在 persona 分支走 persona_lock()（锁 config.persona_workspace_path 真实目录）。
     """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
+        if kwargs.get("persona"):
+            with persona_lock():
+                return func(*args, **kwargs)
         ws = kwargs.get("workspace")
         with workspace_lock(ws):
             return func(*args, **kwargs)
@@ -84,6 +93,50 @@ PROVENANCE_LABELS = {
 # 后者正是 P0-E 要修的缺陷（实测 persona 独占 60% 的 top-5 槽位）。
 # 加成必须与 project 层共享同一归一化基准才成立，见 search() 内的合并检索。
 PERSONA_BOOST = 1.1
+
+
+# v3.16.1 (SB-05)：关键 token 签名——决定两条相似内容是否「等价」。
+# SimHash 判重对单字数值改动不敏感（实测「30集→31集」sim=0.938），
+# 一旦越过 0.95 就会把数值更正当重复吞掉。这里把数字/日期/版本/比例/
+# 否定词单独抽出来比对：签名不同 = 内容不等价 = 不许当重复跳过。
+_CRITICAL_PATTERNS = (
+    re.compile(r"\d+(?:[.,]\d+)*\s*%"),          # 百分比 12.5%
+    re.compile(r"\d{4}-\d{1,2}-\d{1,2}"),        # 日期 2026-12-11
+    re.compile(r"\bv?\d+(?:\.\d+){1,}\b"),       # 版本号 v3.16.1 / 1.2.3
+    re.compile(r"\d+\s*[:：/]\s*\d+"),           # 比例 9:16 / 16:9
+    re.compile(r"\d+(?:\.\d+)?"),                # 裸数字 30 / 31 / 3.5
+    re.compile(r"不|没|未|无|非|禁止|不得|无需|勿|别"),  # 否定词
+)
+
+
+def _critical_signature(text):
+    """抽取关键 token 签名（保序去重的元组）。
+
+    用于幂等去重的安全阀：签名一致才允许把两条高相似内容当作同一条。
+    """
+    if not text:
+        return ()
+    tokens = []
+    for pat in _CRITICAL_PATTERNS:
+        for m in pat.findall(text):
+            tok = m if isinstance(m, str) else m[0]
+            tok = re.sub(r"\s+", "", tok)
+            if tok and tok not in tokens:
+                tokens.append(tok)
+    return tuple(tokens)
+
+
+def _signature_diff(old_sig, new_sig):
+    """把两个签名的差异压成一行可读文本（用于去重提示）。"""
+    old_set, new_set = set(old_sig), set(new_sig)
+    removed = sorted(old_set - new_set)
+    added = sorted(new_set - old_set)
+    parts = []
+    if removed:
+        parts.append("旧有 " + "/".join(removed[:4]))
+    if added:
+        parts.append("新有 " + "/".join(added[:4]))
+    return "；".join(parts) if parts else "顺序不同"
 
 
 def compute_provenance(mem):
@@ -157,10 +210,12 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
         raise ValueError("content cannot be empty or whitespace-only")
 
     # v3.8.0: persona 层走独立的读写路径
+    # v3.16.1 (SB-03)：写事务一律 strict 读——文件损坏时抛 CorruptStoreError
+    # 拒绝写入，绝不拿 [] 继续写把损坏文件覆盖成「只剩新记录」。
     if persona:
-        memories = read_persona_memories()
+        memories = read_persona_memories(strict=True)
     else:
-        memories = read_memories(workspace)
+        memories = read_memories(workspace, strict=True)
     config = load_config()
 
     # v3.12.2（阶段2-B 时态启用）：valid_from 缺省锚定创建日期。
@@ -191,22 +246,39 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
     # 与下方「只告警不阻断」的冲突检测不同，这里会**真的不写入**。
     # 放在写入边界做防御，胜过事后靠审计清理（实测重复率 0.7%，
     # 但它是个会持续累积的问题）。
-    if dedupe:
+    #
+    # v3.16.1 (SB-05) 两处修正：
+    #   ① 显式 replaces 时**不做**幂等跳过——调用方已指明这是替代，
+    #      原版在处理替代关系之前就提前 return，旧记忆永远不会被标 superseded。
+    #   ② 关键 token（数字/日期/版本/比例/否定词）不同就不算重复。
+    #      SimHash 对「30集→31集」这类单字差异不敏感（实测 sim=0.938），
+    #      一旦越过阈值就会把数值更正当重复吞掉。相似度只用于**提示**差异，
+    #      不作为「内容等价」的判据。
+    if dedupe and not replaces:
         try:
             from sb_search import simhash_similarity as _sh_sim
+            new_sig = _critical_signature(content)
             for _ex in memories:
                 if _ex.get("status") != "active":
                     continue
                 if (_ex.get("entity") or "general").lower() != (
                         entity or "general").lower():
                     continue
-                if _sh_sim(sh, _ex.get("simhash") or 0) >= DEDUPE_SIMHASH_THRESHOLD:
-                    print(f"  ⓘ 幂等写入：已存在高度相似记忆 {_ex['id']}"
-                          f"（simhash >= {DEDUPE_SIMHASH_THRESHOLD}），跳过新增。")
-                    # 不修改原对象：加下划线前缀的副本字段，避免污染落盘数据
-                    hit = dict(_ex)
-                    hit["_dedupe_hit"] = True
-                    return hit
+                if _ex.get("type") != mem_type:
+                    continue
+                if _sh_sim(sh, _ex.get("simhash") or 0) < DEDUPE_SIMHASH_THRESHOLD:
+                    continue
+                ex_sig = _critical_signature(_ex.get("content", ""))
+                if ex_sig != new_sig:
+                    print(f"  ⓘ 相似但关键信息不同（{_ex['id']}），不视为重复："
+                          f"{_signature_diff(ex_sig, new_sig)}")
+                    continue
+                print(f"  ⓘ 幂等写入：已存在高度相似记忆 {_ex['id']}"
+                      f"（simhash >= {DEDUPE_SIMHASH_THRESHOLD}），跳过新增。")
+                # 不修改原对象：加下划线前缀的副本字段，避免污染落盘数据
+                hit = dict(_ex)
+                hit["_dedupe_hit"] = True
+                return hit
         except (ImportError, TypeError, ValueError) as e:
             print(f"  ⚠ 幂等写入检查跳过：{e}")
 
@@ -413,7 +485,7 @@ def update_memory(mem_id, content=None, confidence=None, status=None,
     v2.1.0: supports updating valid_from and valid_until temporal fields.
     Returns the updated memory or None.
     """
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     updated = None
     for m in memories:
         if m["id"] == mem_id:
@@ -448,7 +520,7 @@ def update_memory(mem_id, content=None, confidence=None, status=None,
 @_write_locked
 def delete_memory(mem_id, workspace=None):
     """Delete a memory by ID. Returns True if deleted."""
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     original_len = len(memories)
     memories = [m for m in memories if m["id"] != mem_id]
     if len(memories) < original_len:
@@ -476,7 +548,7 @@ def merge_memories(id1, id2, workspace=None):
     Merge two memories. The higher-confidence memory absorbs the lower one.
     Returns the merged memory or None if failed.
     """
-    memories = read_memories(workspace)  # v3.8.7: 直接持有全量引用，不走 update_memory 的重复读
+    memories = read_memories(workspace, strict=True)  # v3.8.7: 直接持有全量引用，不走 update_memory 的重复读
     m1 = m2 = None
     for m in memories:
         if m["id"] == id1: m1 = m
@@ -529,19 +601,48 @@ def merge_memories(id1, id2, workspace=None):
     return keeper
 
 
-def search(query, limit=10, workspace=None, update_access_stats=False):
+def search(query, limit=10, workspace=None, update_access_stats=False,
+           include_expired=False):
     """
     Search memories using hybrid retrieval.
     v2.1.0: time-aware filtering — expired memories get slight score penalty.
     R4 修复 (2026-07-10): update_access_stats 参数化写副作用，调用方可禁用。
     v3.9.5 P2-11: 默认关 access 回写（读路径不带写副作用），调用方显式 opt-in。
     R5 修复 (2026-07-10): 过期判断加日期格式校验，非 YYYY-MM-DD 不误判。
+
+    v3.16.1 (SB-06)：默认在**排序前过滤**失效记录，而不是只降权。
+      原版对过期记录 ×0.85、对未来记录（valid_from > 今天）完全不处理，
+      实测 2020 年过期的结论仍能排第一、2099 年才生效的记录也排第一。
+      现在默认排除「已过期」与「尚未生效」两条，include_expired=True 时
+      保留历史模式（仍走 ×0.85 降权，用于查历史）。
     Returns list of results with scores.
     """
     from datetime import datetime, timezone as tz
     memories = read_memories(workspace)
-    # Only search active memories
-    active = [m for m in memories if m.get("status") == "active"]
+    now = datetime.now().strftime("%Y-%m-%d")  # v3.8.7: 本地时间
+
+    def _is_date(s):
+        # R5: 格式校验——非 YYYY-MM-DD 不参与时效判断
+        try:
+            datetime.strptime(str(s)[:10], "%Y-%m-%d")
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    def _in_window(m):
+        if include_expired:
+            return True
+        valid_until = m.get("valid_until")
+        if valid_until and _is_date(valid_until) and valid_until[:10] < now:
+            return False  # 已过期
+        valid_from = m.get("valid_from")
+        if valid_from and _is_date(valid_from) and valid_from[:10] > now:
+            return False  # 尚未生效
+        return True
+
+    # Only search active memories（v3.16.1：叠加时效窗口过滤）
+    active = [m for m in memories
+              if m.get("status") == "active" and _in_window(m)]
     config = load_config()
     threshold = config.get("similarity_threshold", 0.15) * 0.3  # Lower threshold for search
 
@@ -562,7 +663,8 @@ def search(query, limit=10, workspace=None, update_access_stats=False):
     # 修法：两层合并成**一次**检索 → 单次归一化 → 共享同一个最高分。×1.1 的
     # 语义随之恢复为「相关的身份记忆优先」，而不再是「身份记忆无条件优先」。
     persona_memories = read_persona_memories() or []
-    persona_active = [m for m in persona_memories if m.get("status") == "active"]
+    persona_active = [m for m in persona_memories
+                      if m.get("status") == "active" and _in_window(m)]
     persona_ids = {m["id"] for m in persona_active}
     # workspace 本身可能就是 persona 层，去重后再合并，避免同一条被计两次
     pool = [m for m in active if m["id"] not in persona_ids] + persona_active
@@ -571,20 +673,11 @@ def search(query, limit=10, workspace=None, update_access_stats=False):
                               workspace=workspace)
 
     # v2.1.0: time-aware score penalty for expired facts
-    now = datetime.now().strftime("%Y-%m-%d")  # v3.8.7: 本地时间
+    # v3.16.1：默认已在上游过滤；include_expired=True 时仍走 ×0.85 降权（历史模式）
     scored_results = []
     for mem, score, match_type in results:
         valid_until = mem.get("valid_until")
-        # R5: 格式校验——非 YYYY-MM-DD 不视为过期
-        if valid_until:
-            try:
-                datetime.strptime(valid_until[:10], "%Y-%m-%d")
-                is_expired = valid_until < now
-            except ValueError:
-                is_expired = False  # 格式不合法，不视为过期
-        else:
-            is_expired = False
-        if is_expired:
+        if valid_until and _is_date(valid_until) and valid_until[:10] < now:
             # Expired — slight penalty, don't completely hide
             score = score * 0.85
         scored_results.append((mem, score, match_type))
@@ -619,15 +712,17 @@ def search(query, limit=10, workspace=None, update_access_stats=False):
             pass  # 遗忘治理是软指标，任何异常不阻塞检索主流程
 
     # R4: 写副作用参数化——update_access_stats=False 时不更新 access_count
-    # v3.8.7: 复用第一次 read_memories 的引用（memories），避免二次全读
+    # v3.16.1 (SB-01)：回写改为「持锁 → 重读最新数组 → 只按 ID 合并计数」。
+    # 原版在检索开始时读到的旧数组上改计数、结束时整数组写回，检索期间其他
+    # 进程新增的记忆会被这次写回抹掉（实测复现：seed 保留、并发新增丢失）。
+    # 读路径仍不加排他锁——只把「回写」这一个小事务锁住，检索并发性不变。
     if update_access_stats and scored_results:
         result_ids = {r[0]["id"] for r in scored_results}
-        now_ts = get_timestamp()
-        for m in memories:
-            if m["id"] in result_ids:
-                m["access_count"] = m.get("access_count", 0) + 1
-                m["last_accessed"] = now_ts
-        write_memories(memories, workspace)
+        try:
+            bump_access_stats(result_ids, workspace)
+        except CorruptStoreError as e:
+            # 损坏时绝不静默回写（回写会覆盖损坏文件 = 清库）
+            print(f"  ⚠ 访问统计回写已跳过：{e}", file=sys.stderr)
 
     # v3.11.2 P0-E: persona 层的合并已上移到检索前（合并成一次检索以共享量纲）
     # 与遗忘降权处（套用 PERSONA_BOOST 系数）。此处不再有独立的 persona 检索。
@@ -1011,7 +1106,7 @@ def increment_memory_counter(mem_id, workspace=None):
     Instead of creating a duplicate, update the existing memory's
     access_count and last_accessed timestamp.
     """
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     for m in memories:
         if m["id"] == mem_id:
             m["access_count"] = m.get("access_count", 0) + 1
@@ -1233,7 +1328,8 @@ def get_expression_profile(workspace=None):
     return profile
 
 
-def search_with_correction(query, limit=10, workspace=None, update_access_stats=False):
+def search_with_correction(query, limit=10, workspace=None, update_access_stats=False,
+                           include_expired=False):
     """
     Search with automatic typo/wording correction.
     
@@ -1251,12 +1347,14 @@ def search_with_correction(query, limit=10, workspace=None, update_access_stats=
     
     # Search with corrected query
     results = search(corrected_query, limit=limit, workspace=workspace,
-                     update_access_stats=update_access_stats)
+                     update_access_stats=update_access_stats,
+                     include_expired=include_expired)
     
     # If corrections were made, also search with original query
     if correction_result["corrections"]:
         original_results = search(query, limit=limit, workspace=workspace,
-                                  update_access_stats=update_access_stats)
+                                  update_access_stats=update_access_stats,
+                                  include_expired=include_expired)
         
         # Merge: add original results that aren't already in corrected results
         existing_ids = {r[0]["id"] for r in results}
