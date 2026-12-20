@@ -7,6 +7,8 @@ Copyright (c) 2026 A1m1ng777888. Licensed under MIT.
 Author: A1m1ng777888
 """
 
+import functools
+import inspect
 import json
 import os
 import sys
@@ -25,9 +27,10 @@ DEFAULT_DATA_DIR = os.path.expanduser(
 # v3.13.0: 同步 bump（此前停留在 3.12.1，落后 SKILL.md 三个小版本）
 # v3.15.0: 漂移四态 + 语义/治理分工 + 截断根因修复
 # v3.16.1: 并发写丢失 / persona 锁错位 / 损坏静默清库 / 去重吞更正 / 时效未过滤
-VERSION = "3.16.1"
+# v3.22.0: 记忆来源与有效期治理（sb_policy）+ 显式反馈 + 可选本地语义检索（v3.17–3.22 合并）
+VERSION = "3.22.0"
 # v3.13.1: 发布日期同样单点化（此前 `version` 子命令硬编码 2026-08-06，随版本一起漂移）
-RELEASE_DATE = "2026-12-11"
+RELEASE_DATE = "2026-12-20"
 
 # v3.9.5 P2-9: warmup 常量统一来源（消除 sb_reasoning/sb_entanglement 重复定义）
 WARMUP_MEMORY_THRESHOLD = 15
@@ -138,14 +141,14 @@ def save_config(config):
     write_json(config_path, config)  # B6: 统一走原子写
 
 
-def resolve_workspace():
+def resolve_workspace(*, initialize=True):
     """v3.8.0: 从 cwd 向上找 .workbuddy 标记，解析项目 workspace 名。
 
     解析链：
     1. os.getcwd() → 向上爬找 .workbuddy/ 目录
     2. 找到 → 取父目录名当 workspace 名（如 "my-project"）
        - 排除用户主目录（~/.workbuddy 是平台全局配置，不是项目标记）
-    3. workspace 不存在 → ensure_workspace() 自动建
+    3. workspace 不存在 → ensure_workspace() 自动建（initialize=False 只解析名称）
     4. 找不到 .workbuddy（或只有主目录的）→ fallback config.current_workspace → "default"
 
     Returns:
@@ -162,7 +165,8 @@ def resolve_workspace():
                 break
             # 找到项目级 .workbuddy 标记，取父目录名当 workspace 名
             ws_name = current.name
-            ensure_workspace(ws_name)
+            if initialize:
+                ensure_workspace(ws_name)
             return ws_name
         if current.parent == current:
             break  # 到根目录了
@@ -202,27 +206,7 @@ def get_persona_workspace_dir():
     """
     persona_path = _resolve_persona_dir()
     if load_config().get("persona_workspace_path"):
-        # 用户显式配置了路径（如本地知识库下）
-        ensure_dir(persona_path)
-        # 确保数据文件存在
-        memories_path = os.path.join(persona_path, "memories.json")
-        graph_path = os.path.join(persona_path, "graph.json")
-        meta_path = os.path.join(persona_path, "meta.json")
-        if not os.path.exists(memories_path):
-            write_json(memories_path, [])
-        if not os.path.exists(graph_path):
-            write_json(graph_path, {"nodes": {}, "edges": {}})
-        if not os.path.exists(meta_path):
-            write_json(meta_path, {
-                "name": "persona",
-                "created_at": get_timestamp(),
-                "memory_count": 0,
-                "node_count": 0,
-                "edge_count": 0,
-                "last_self_check": None
-            })
-        return persona_path
-    # 默认 fallback：在标准 workspaces 目录下建 persona
+        _initialize_workspace(persona_path, "persona")
     return persona_path
 
 
@@ -243,8 +227,7 @@ def read_persona_memories(strict=False):
     persona_dir = _resolve_persona_dir()
     memories_path = os.path.join(persona_dir, "memories.json")
     if strict:
-        data = read_json_strict(memories_path)
-        return [] if data is None else data
+        return _read_memory_list(memories_path)
     data = read_json(memories_path)
     if data is None:
         if os.path.exists(memories_path):
@@ -288,25 +271,31 @@ def ensure_workspace(workspace_name=None):
     if workspace_name is None:  # v3.9.1: 提前解析，避免 meta name 字段写"default"
         workspace_name = resolve_workspace()
     ws_dir = get_workspace_dir(workspace_name)
-    ensure_dir(ws_dir)
-    # Ensure data files exist
+    _initialize_workspace(ws_dir, workspace_name)
+    return ws_dir
+
+
+def _initialize_workspace(ws_dir, workspace_name):
+    # Recheck under lock so a concurrent first read cannot erase the first write.
     memories_path = os.path.join(ws_dir, "memories.json")
     graph_path = os.path.join(ws_dir, "graph.json")
     meta_path = os.path.join(ws_dir, "meta.json")
-    if not os.path.exists(memories_path):
-        write_json(memories_path, [])
-    if not os.path.exists(graph_path):
-        write_json(graph_path, {"nodes": {}, "edges": {}})
-    if not os.path.exists(meta_path):
-        write_json(meta_path, {
-            "name": workspace_name or "default",
-            "created_at": get_timestamp(),
-            "memory_count": 0,
-            "node_count": 0,
-            "edge_count": 0,
-            "last_self_check": None
-        })
-    return ws_dir
+    if all(os.path.exists(p) for p in (memories_path, graph_path, meta_path)):
+        return
+    with _dir_lock(ws_dir):
+        if not os.path.exists(memories_path):
+            write_json(memories_path, [])
+        if not os.path.exists(graph_path):
+            write_json(graph_path, {"nodes": {}, "edges": {}})
+        if not os.path.exists(meta_path):
+            write_json(meta_path, {
+                "name": workspace_name or "default",
+                "created_at": get_timestamp(),
+                "memory_count": 0,
+                "node_count": 0,
+                "edge_count": 0,
+                "last_self_check": None
+            })
 
 
 def list_workspaces():
@@ -380,19 +369,19 @@ def read_json(path):
         return None
 
 
-def read_json_strict(path, retries=3, retry_delay=0.05):
-    """严格读：只有「文件不存在」返回 None，其余异常一律抛 CorruptStoreError。
+def read_json_strict(path, retries=3, retry_delay=0.05, *, missing=None):
+    """严格读：文件不存在返回 missing，其他读取错误抛 CorruptStoreError。
 
     v3.16.1 (SB-03)。OSError 走有限重试——Windows 上并发读者持句柄会让读
     短暂失败，重试后仍失败才判定为不可用，避免把瞬时争用误判成损坏。
     """
-    if not os.path.exists(path):
-        return None
     last_err = None
     for attempt in range(retries):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
+        except FileNotFoundError:
+            return missing
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             # 内容本身坏了，重试无意义
             raise CorruptStoreError(path, f"parse failed: {e}") from e
@@ -401,6 +390,17 @@ def read_json_strict(path, retries=3, retry_delay=0.05):
             if attempt < retries - 1:
                 time.sleep(retry_delay)
     raise CorruptStoreError(path, f"io error after {retries} attempts: {last_err}")
+
+
+def _read_memory_list(path):
+    """A missing store can be initialized. JSON null or malformed records cannot."""
+    records = read_json_strict(path, missing=[])
+    if not isinstance(records, list):
+        raise CorruptStoreError(path, "expected a JSON array of memories")
+    for i, record in enumerate(records):
+        if not isinstance(record, dict) or not record.get("id"):
+            raise CorruptStoreError(path, f"invalid memory at index {i}: expected an object with an id")
+    return records
 
 
 def write_json(path, data):
@@ -487,8 +487,10 @@ except ImportError:  # POSIX
     import fcntl
     _HAS_MSVCRT = False
 
-_write_lock_depth = {}                # {ws_dir: depth} 进程内重入计数
-_write_lock_state_mutex = threading.Lock()
+# Re-entry belongs to one thread, never to all threads in the process.
+_local_locks = {}
+_lock_registry_guard = threading.Lock()
+_held_dirs = threading.local()
 
 
 def _acquire_os_lock(f):
@@ -533,35 +535,25 @@ def _dir_lock(target_dir):
     # 此刻锁尚未持有，多进程首写同一新库时 os.replace 会撞 WinError 5。
     # 初始化留给事务函数内部的 read_memories（那时已持锁）。
     ensure_dir(target_dir)
-    key = str(target_dir)
-
-    with _write_lock_state_mutex:
-        depth = _write_lock_depth.get(key, 0)
-    if depth > 0:
-        # 本进程已持有 → 可重入，仅增加计数
-        with _write_lock_state_mutex:
-            _write_lock_depth[key] = depth + 1
-        try:
+    key = os.path.normcase(os.path.realpath(target_dir))
+    with _lock_registry_guard:
+        if key not in _local_locks:
+            _local_locks[key] = threading.RLock()
+        lock = _local_locks[key]
+    with lock:
+        if not hasattr(_held_dirs, "paths"):
+            _held_dirs.paths = set()
+        if key in _held_dirs.paths:
             yield
-        finally:
-            with _write_lock_state_mutex:
-                _write_lock_depth[key] -= 1
-        return
-
-    lock_path = os.path.join(target_dir, ".write.lock")
-    f = open(lock_path, "a+")
-    try:
-        _acquire_os_lock(f)
-        with _write_lock_state_mutex:
-            _write_lock_depth[key] = 1
-        try:
-            yield
-        finally:
-            with _write_lock_state_mutex:
-                _write_lock_depth[key] = 0
-            _release_os_lock(f)
-    finally:
-        f.close()
+            return
+        with open(os.path.join(target_dir, ".write.lock"), "a+") as handle:
+            _acquire_os_lock(handle)
+            _held_dirs.paths.add(key)
+            try:
+                yield
+            finally:
+                _held_dirs.paths.remove(key)
+                _release_os_lock(handle)
 
 
 @contextmanager
@@ -588,6 +580,25 @@ def persona_lock():
         yield
 
 
+def write_locked(func):
+    """Lock the actual store throughout a read-modify-write, including positional calls."""
+    signature = inspect.signature(func)
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        if bound.arguments.get("persona"):
+            lock = persona_lock()
+        else:
+            if bound.arguments.get("workspace") is None:
+                bound.arguments["workspace"] = resolve_workspace()
+            lock = workspace_lock(bound.arguments["workspace"])
+        with lock:
+            return func(*bound.args, **bound.kwargs)
+
+    return wrapper
+
+
 def read_memories(workspace=None, strict=False):
     """Read all memories from workspace.
 
@@ -598,8 +609,7 @@ def read_memories(workspace=None, strict=False):
     ws_dir = ensure_workspace(workspace)
     path = os.path.join(ws_dir, "memories.json")
     if strict:
-        data = read_json_strict(path)
-        return [] if data is None else data
+        return _read_memory_list(path)
     data = read_json(path)
     if data is None:
         if os.path.exists(path):
@@ -659,10 +669,19 @@ def bump_access_stats(mem_ids, workspace=None):
         return updated
 
 
-def read_graph(workspace=None):
+def read_graph(workspace=None, strict=False):
     """Read knowledge graph from workspace."""
     ws_dir = ensure_workspace(workspace)
     path = os.path.join(ws_dir, "graph.json")
+    if strict:
+        graph = read_json_strict(path)
+        if not isinstance(graph, dict) or not all(
+            isinstance(graph.get(key), dict) and
+            all(isinstance(entry, dict) for entry in graph[key].values())
+            for key in ("nodes", "edges")
+        ):
+            raise CorruptStoreError(path, "expected graph with nodes and edges maps")
+        return graph
     data = read_json(path)
     # v3.9.1: 与 read_memories 一致——损坏时备份 + warning
     if data is None and os.path.exists(path):

@@ -9,25 +9,14 @@ Author: A1m1ng777888
 
 import sys
 import os
-import functools
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sb_policy import visible
 from sb_core import (
+    write_locked,
     generate_id, get_timestamp, read_graph, write_graph,
-    print_json, load_config, workspace_lock
+    print_json, load_config
 )
-
-
-def _write_locked(func):
-    """写事务装饰器：graph 写操作整体包进跨进程 workspace 锁（2026-08-30 并发安全修复）。
-    与 sb_memory._write_locked 同构；锁在 sb_core.workspace_lock 层可重入，
-    因此 add_node 内再嵌套其他已锁写调用也不会死锁。"""
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        ws = kwargs.get("workspace")
-        with workspace_lock(ws):
-            return func(*args, **kwargs)
-    return wrapper
 
 
 # Node types
@@ -50,7 +39,7 @@ EDGE_TYPES = [
 ]
 
 
-@_write_locked
+@write_locked
 def add_node(name, node_type="concept", aliases=None, attributes=None,
              related_memory=None, workspace=None):
     """
@@ -58,7 +47,7 @@ def add_node(name, node_type="concept", aliases=None, attributes=None,
     If a node with the same name/alias exists, update it instead.
     Returns the node dict.
     """
-    graph = read_graph(workspace)
+    graph = read_graph(workspace, strict=True)
 
     # Check for existing node (entity alignment)
     existing = find_node(name, graph)
@@ -99,7 +88,7 @@ def add_node(name, node_type="concept", aliases=None, attributes=None,
     return node
 
 
-@_write_locked
+@write_locked
 def add_edge(source_name_or_id, target_name_or_id, edge_type="related_to",
              weight=1.0, source_memory=None, workspace=None):
     """
@@ -110,7 +99,7 @@ def add_edge(source_name_or_id, target_name_or_id, edge_type="related_to",
     if edge_type not in EDGE_TYPES:
         raise ValueError(f"Invalid edge type: {edge_type}. Must be one of {EDGE_TYPES}")
 
-    graph = read_graph(workspace)
+    graph = read_graph(workspace, strict=True)
 
     # Resolve source node
     source_node = find_node(source_name_or_id, graph)
@@ -119,7 +108,7 @@ def add_edge(source_name_or_id, target_name_or_id, edge_type="related_to",
             source_node = graph["nodes"][source_name_or_id]
         else:
             source_node = add_node(source_name_or_id, workspace=workspace)
-            graph = read_graph(workspace)  # Reload after modification
+            graph = read_graph(workspace, strict=True)  # Reload after modification
 
     # Resolve target node
     target_node = find_node(target_name_or_id, graph)
@@ -128,7 +117,7 @@ def add_edge(source_name_or_id, target_name_or_id, edge_type="related_to",
             target_node = graph["nodes"][target_name_or_id]
         else:
             target_node = add_node(target_name_or_id, workspace=workspace)
-            graph = read_graph(workspace)  # Reload
+            graph = read_graph(workspace, strict=True)  # Reload
 
     # Check if edge already exists
     for edge_id, edge in graph.get("edges", {}).items():
@@ -284,10 +273,10 @@ def query_graph(name_or_id, depth=2, workspace=None):
     }
 
 
-@_write_locked
+@write_locked
 def delete_node(node_id_or_name, workspace=None):
     """Delete a node and all its edges."""
-    graph = read_graph(workspace)
+    graph = read_graph(workspace, strict=True)
     node = find_node(node_id_or_name, graph)
     if not node:
         return False
@@ -376,7 +365,7 @@ GRAPH_BUILD_PSEUDO_DOCS = 5  # 伪文档取每实体的前 N 条最长成员记�
 RELATED_NODES_MAX = 5        # related_nodes 回填上限（= ent_score 满分刻度）
 
 
-@_write_locked
+@write_locked
 def build_from_memories(workspace=None, floor=GRAPH_BUILD_FLOOR, top_k=GRAPH_BUILD_TOP_K,
                         dry_run=False):
     """从 active 记忆自动构建知识图谱，并回填记忆的 related_nodes。
@@ -384,7 +373,6 @@ def build_from_memories(workspace=None, floor=GRAPH_BUILD_FLOOR, top_k=GRAPH_BUI
     v3.11.2 (P0-I 审阅补遗)：本函数做 read-modify-write 且会重写
     memories.json（related_nodes 回填），必须持有跨进程写锁——鲸砚（DSH）
     与砚共享记忆池，并发 add_memory 时无锁建图会丢写入（2026-08-30 审阅发现）。
-    ⚠️ 调用方必须以 workspace= 关键字传参（装饰器从 kwargs 取锁名）。
 
     流程：entity 分桶 → 建节点 → 伪文档余弦相似度 → top-K 建边 →
     回填 related_nodes。graph.json 与 memories.json 各写一次。
@@ -397,8 +385,8 @@ def build_from_memories(workspace=None, floor=GRAPH_BUILD_FLOOR, top_k=GRAPH_BUI
     from collections import Counter, defaultdict
     import math
 
-    memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    memories = read_memories(workspace, strict=True)
+    active = list(visible(memories))
 
     # 1) entity 分桶（general/空 不建节点）
     groups = defaultdict(list)
@@ -477,7 +465,7 @@ def build_from_memories(workspace=None, floor=GRAPH_BUILD_FLOOR, top_k=GRAPH_BUI
     # 5) 落盘：只为「有边」的实体建节点。
     #    孤立实体节点（无边）不携带任何图信息，还会被 selfcheck 的 orphans
     #    检查持续告警——留待未来某次重建时它连上了再纳入。
-    graph = read_graph(workspace)
+    graph = read_graph(workspace, strict=True)
     nodes = graph.setdefault("nodes", {})
     edges = graph.setdefault("edges", {})
     now = get_timestamp()

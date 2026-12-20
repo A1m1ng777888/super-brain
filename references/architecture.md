@@ -1,6 +1,11 @@
 # Super Brain v3.0.0 架构白皮书
 
 > 五层十六模块：从感知、认知、关联、自愈到存储的完整认知增强系统。
+>
+> **v3.22.0 增补说明**：本白皮书为 v3.0.0 快照。v3.22.0 新增共享政策层 `sb_policy.py`
+> （有效期与来源规则）及 `sb_recall` / `sb_evidence` / `sb_feedback` / `sb_quote` /
+> `sb_hybrid` / `sb_local_runtime` 六模块；检索主路径自 v3.12 起为 BM25 单路
+> （本文「六通道融合」为 v3.0 历史描述）。现行规则见 `docs/memory-trust-time.md` 与 CHANGELOG。
 
 ---
 

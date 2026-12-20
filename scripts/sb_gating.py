@@ -29,42 +29,18 @@ Author: A1m1ng777888
 import sys
 import os
 import uuid
-import functools
-import inspect
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import sb_policy as policy
 from sb_core import (
+    write_locked,
     read_memories, write_memories, read_meta, update_meta, get_timestamp,
     read_json, write_json, get_workspace_dir, generate_id, DEFAULT_DATA_DIR,
     workspace_lock
 )
 
-
-def _write_locked(func):
-    """写事务装饰器：gating 写操作整体包进跨进程 workspace 锁。
-    与 sb_memory/sb_graph 的 _write_locked 同构（锁在 sb_core.workspace_lock
-    层可重入，嵌套已锁调用不死锁）。
-
-    v3.11.2 (P0-L 审阅补遗)：get_active_workspace / promote / demote /
-    chain_ignite 都是 memories.json 的 read-modify-write，此前**全部无锁**
-    ——sb_memory/sb_graph 写路径上锁后这里成了并发丢写的裸露面（鲸砚并发
-    gating status / memory add 时 last-writer-wins）。
-    与 sb_graph 版的差异：用 inspect 绑定参数取 workspace，兼容位置传参。
-    """
-    sig = inspect.signature(func)
-
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        try:
-            bound = sig.bind_partial(*args, **kwargs)
-            ws = bound.arguments.get("workspace")
-        except TypeError:
-            ws = None
-        with workspace_lock(ws):
-            return func(*args, **kwargs)
-    return wrapper
 
 # --- Defaults -------------------------------------------------------------
 # v3.11.2 (P0-H，编号顺延：P0-E persona / P0-F CJK 已占用、P0-G 已撤回):
@@ -194,7 +170,7 @@ def _dynamic_threshold(workspace=None):
     本函数——小型身份库需要「常驻」语义，不适用比例晋升。
     """
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = list(policy.visible(memories))
     # v3.11.2 (P0-L 审阅补遗)：手动钉选（gating_override）不占自动排名位。
     # 实测主库有 328 条历史 demote override（来源无法溯源，审计已滚动），
     # 其中 18 条挤在 top-50 排名里——若不排除，自动晋升被占位（50→32）。
@@ -287,7 +263,7 @@ def compute_salience(mem, workspace=None):
 
 def is_promoted(mem, workspace=None):
     """True if the memory is active and its salience crosses the threshold."""
-    if mem.get("status") != "active":
+    if not policy.is_effective(mem):
         return False
     return compute_salience(mem, workspace) >= get_threshold(workspace)
 
@@ -361,7 +337,7 @@ def _cap_enforce(active, cap, workspace):
     return demoted
 
 
-@_write_locked
+@write_locked
 def chain_ignite(workspace=None):
     """
     Paper's Ignition: if ANY node of a reasoning chain is promoted (by salience
@@ -372,8 +348,8 @@ def chain_ignite(workspace=None):
     v3.11.x: 点燃后执行 _cap_enforce（DEFAULT_CAP），整链点燃不再能把
     晋升数推过容量上限——洪水保护对独立调用路径同样成立。
     """
-    memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    memories = read_memories(workspace, strict=True)
+    active = list(policy.visible(memories))
     threshold = get_threshold(workspace)
 
     chain_promoted = set()
@@ -406,14 +382,13 @@ def chain_ignite(workspace=None):
             "cap_demoted": cap_demoted}
 
 
-@_write_locked
+@write_locked
 def get_active_workspace(workspace=None, cap=DEFAULT_CAP):
     """
     Return the promoted memories (the 'global workspace' analog).
 
-    **Persists promoted state to disk** (writes memories back).
-    Not thread-safe / Not multi-process safe — last-writer-wins on
-    concurrent access. Chain ignition applied inline; manual
+    Persists promoted state under the workspace lock. Fail on a corrupt
+    store before writing back an empty list. Chain ignition applied inline; manual
     gating_override (promote/demote) is respected.
 
     Promotion rule:
@@ -422,8 +397,8 @@ def get_active_workspace(workspace=None, cap=DEFAULT_CAP):
       3. The result is sorted by salience and capped to `cap` (capacity limit),
          mirroring GWT's limited workspace capacity.
     """
-    memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    memories = read_memories(workspace, strict=True)
+    active = list(policy.visible(memories))
     threshold = get_threshold(workspace)
 
     # v3.6.1: gating_override 优先（手动 promote/demote 不被 salience 重算覆盖）
@@ -468,16 +443,16 @@ def get_active_workspace(workspace=None, cap=DEFAULT_CAP):
         promoted = ranked
 
     write_memories(memories, workspace)
-    return promoted
+    return [policy.public_record(m) for m in promoted]
 
 
 # --- Manual override ------------------------------------------------------
-@_write_locked
+@write_locked
 def promote(mem_id, workspace=None):
     """Force-promote a single memory into the workspace (manual override)."""
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     for m in memories:
-        if m["id"] == mem_id and m.get("status") == "active":
+        if m["id"] == mem_id and policy.is_effective(m):
             before = {"workspace_promoted": m.get("workspace_promoted", False)}
             m["gating_override"] = "promote"
             m["workspace_promoted"] = True
@@ -492,10 +467,10 @@ def promote(mem_id, workspace=None):
     return {"id": mem_id, "promoted": False, "reason": "not found or inactive"}
 
 
-@_write_locked
+@write_locked
 def demote(mem_id, workspace=None):
     """Force-demote a single memory out of the workspace (manual override)."""
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     for m in memories:
         if m["id"] == mem_id:
             before = {"workspace_promoted": m.get("workspace_promoted", False)}
@@ -567,6 +542,7 @@ def get_audit_log(limit=20, workspace=None):
     return {"entries": entries[-limit:], "total": len(entries)}
 
 
+@write_locked
 def rollback(n=1, workspace=None):
     """
     Rollback the last N reversible auto-actions.
@@ -581,7 +557,7 @@ def rollback(n=1, workspace=None):
 
     rolled_back = []
     count = 0
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
 
     for entry in reversed(log["entries"]):
         if count >= n:
@@ -643,9 +619,9 @@ def explain(mem_id, workspace=None):
         "memory_id": mem_id,
         "found": True,
         "current_salience": mem.get("salience"),
-        "current_promoted": mem.get("workspace_promoted", False),
+        "current_promoted": policy.is_effective(mem) and mem.get("workspace_promoted", False),
         "gating_override": mem.get("gating_override"),
-        "provenance": mem.get("provenance", "unknown"),
+        "provenance": policy.public_record(mem).get("provenance", "unknown"),
         "salience_breakdown": {
             "confidence": confidence,
             "recency_days": round(recency_days, 1),
@@ -669,7 +645,7 @@ def calibrate(workspace=None, threshold=None):
     # 328 条历史 demote 中 18 条越阈值），calibrate 报的比例与实际 flag 数对不上。
     threshold = float(threshold) if threshold is not None else get_threshold(workspace)
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = list(policy.visible(memories))
     candidates = [m for m in active if not m.get("gating_override")]
     promoted = [m for m in candidates if compute_salience(m, workspace) >= threshold]
     ratio = len(promoted) / max(len(candidates), 1)
@@ -693,8 +669,8 @@ def calibrate(workspace=None, threshold=None):
 
 def get_status(workspace=None):
     """Compact status snapshot for CLI / diagnostics."""
-    memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    memories = read_memories(workspace, strict=True)
+    active = list(policy.visible(memories))
     promoted = get_active_workspace(workspace)
     return {
         "threshold": get_threshold(workspace),

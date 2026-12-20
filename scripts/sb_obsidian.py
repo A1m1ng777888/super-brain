@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sb_core import write_locked
 from sb_core import read_memories, read_graph, read_meta, get_timestamp, ensure_workspace, list_workspaces
 
 
@@ -530,6 +531,7 @@ def wikilinks_per_memory(mem_id, graph):
     return count
 
 
+@write_locked
 def reverse_sync_from_obsidian(workspace=None, vault_path=None, dry_run=True):
     """
     Read .md files from vault and sync changes back to JSON.
@@ -544,7 +546,7 @@ def reverse_sync_from_obsidian(workspace=None, vault_path=None, dry_run=True):
     if not os.path.isdir(export_dir):
         return {"synced": 0, "message": "Export directory not found. Run export first."}
     
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     id_map = {m["id"]: m for m in memories}
     
     changes = []

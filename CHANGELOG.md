@@ -1,5 +1,106 @@
 # Changelog — Super Brain 超脑
 
+## v3.22.0 (2026-12-20) — 记忆来源与有效期治理 + 显式反馈 + 可选本地语义检索
+
+> **合并补记**：v3.17–v3.21 无独立变更记录（开发侧 CHANGELOG 断档）。本条目于 2026-12-20
+> 由 3.16.1 → 3.22.0 全量文件级 diff 重建，按主题归类（无逐版记录）。
+> diff 基线：新增 46 文件 / 语义变更 12 文件 / 仅行尾差异 24 文件（后者保持远端原字节，不进本次变更）。
+> 检索核心 `sb_search.py` 零差异，BM25 主路径未动。
+
+### 新增 — 政策层 sb_policy（共享有效期与来源规则）
+
+- `MemoryPolicyError`：非法输入拒绝整个写入事务。
+- 日期统一本地日历日：`check_date` / `check_window`（起止含当天，起点不得晚于终点）。
+- `is_effective` / `visible`：排序前按有效期过滤；`superseded_on` = 后继的 `valid_from`，旧版本在切换日让位。
+- `attribution`：只有显式用户确认（`confirmed_by_user` + 非空 `evidence_ref`）才能标 `verified`；
+  置信度不再自动晋升「已验证」（v3.7 旧逻辑退役）。推理步骤永不能标为用户陈述。
+- `public_record`：无确认字段的旧记录查询时降为「待核对」，原标签保留在
+  `legacy_provenance` / `legacy_provenance_source`；**落盘 JSON 不批量重写**。
+- `invalidate_attribution`：编辑正文、合并、整合压缩即失效原确认。
+
+### 新增 — 显式反馈 sb_feedback（memory feedback）
+
+- `record / withdraw / link / guidance / history` 五个子命令；独立版本化日志，
+  单稿级偏好不会泄漏进无范围限定的记忆检索。
+- 未带 `--confirm` 只预览；提交必须 `--confirm --ref <证据引用>`。
+- 范围二分：`--item`（仅此稿）vs `--reuse`（同场景复用，需用户明确确认）；`--scene` / `--aspect` 必填。
+- `memory context --scene [--item] [--aspect]` 注入适用反馈；被拒替代、过期建议、争议引文一律不注入。
+
+### 新增 — 来源核对 sb_evidence（memory evidence）
+
+- 单实体单值字段的抽取式核对：中文问句「X的Y是什么」或 `--entity --field`。
+- 无 top-k / 阈值截断——该实体全部可见记录参与；值必须是原文连续子串；
+  不确定表述（待定/可能/计划…）识别后弃权。不做通用问答，不做 NLI。
+
+### 新增 — 中文召回 sb_recall + sb_quote（memory recall）
+
+- 先解析显式别名/命名记录，再可选语义引文（`--semantic`）；支持 `--as-of`。
+- sb_quote：20 条保守意图规则（时刻/频率/时长/颜色/位置/保管人…），只返回原文短引文，
+  绝不生成值；未识别意图弃权。别名建议需用户确认，引文标注待核对。
+
+### 新增 — 可选本地语义检索 sb_hybrid + sb_local_runtime
+
+- `memory search / context --retrieval {bm25,dense,hybrid,rerank}`，默认 bm25 不变。
+- 离线 BGE（bge-small-zh-v1.5 量化 ONNX）：无网络调用、无磁盘索引、模型文件 SHA-256 校验、
+  线程安全有界缓存。
+- 余弦相似度与 BM25 相对分量纲不同：语义通道保留自身排序，`review_flags` / `bm25_fallback` 显式标注。
+- `sb_local_runtime.setup` 仅在显式请求语义时加载本地模型环境
+  （Windows `%LOCALAPPDATA%\SuperBrain\v322`，`SUPERBRAIN_BGE_DIR` 可覆盖模型目录）。
+- 依赖：默认路径仍纯标准库；语义通道需 onnxruntime / tokenizers / numpy
+  （见 benchmark/hybrid/requirements.txt）。
+
+### 新增 — 版本调度与撤销（时态治理）
+
+- `memory add --origin {unknown,user_statement,system_inference,auto_ingest,document}
+  --confirmed-by-user --evidence-ref`。origin 标识陈述者，source 标识写入客户端。
+- 未来替代在 `valid_from` 当日生效，写入日不切换：旧记录得 `superseded_on`，
+  到切换日才标 `superseded`。
+- `memory cancel-replacement --id`：撤销未生效叶子版本，恢复前一版本，审计痕迹保留
+  （`cancelled_at` / `cancelled_replacement_of`，归档不删除）。
+- `update_memory`：替代链上的记录拒绝直接改状态/日期（走 cancel-replacement 或新增版本）；
+  正文改动即失效确认。
+- `delete_memory`：清理悬空 replaces / replaced_by 链接，不给旧版本留「未来截止」；写前校验图谱。
+- `merge_memories` / consolidate：替代链记录不可合并；整合提案排除已链接记录；后继必须存在且 active。
+- 去重收紧：有效期窗口与来源一致才判重——数值/写法更正不再被幂等吞掉。
+- `valid_from` 缺省锚定：过期导入保留未知起点，不产生倒挂窗口。
+- `--as-of YYYY-MM-DD` 历史回看：与 `--include-expired` 互斥；历史读不写访问计数；
+  无起点日期的记录不参与回看；历史上下文不支持 `--workspace-only`。
+
+### 加固 — 锁与存储安全
+
+- `write_locked` 统一收进 sb_core：线程局部重入（旧进程级计数会让其他线程「搭便车」穿锁）、
+  realpath/normcase 键、位置参数绑定；取代 sb_memory / sb_gating / sb_graph 三处局部副本。
+- 此前无锁的写路径补锁：`gating.rollback`、`longterm.build_index`、
+  `obsidian.reverse_sync_from_obsidian`、`pipeline.cleanup_memories`、
+  `reasoning.capture_reasoning_chain`、`forgetting apply`。
+- 严格读扩面：`read_json_strict(missing=)` 消除 exists/open 竞态；`_read_memory_list` 校验数组形状
+  （null / 缺 id → CorruptStoreError）；`read_graph(strict=True)` 校验 nodes/edges 结构；
+  写事务遇损坏先失败，绝不把空列表写回损坏库。
+- 工作空间初始化持锁 + 双检（`_initialize_workspace`），并发首读不再抹掉首写；
+  `resolve_workspace(initialize=False)` 支持只读解析。
+- 提示/警告全部改走 stderr，stdout 保持纯 JSON。
+- CorruptStoreError 提示改为「保留原文件，从已验证备份恢复」，不再建议删除文件。
+- `policy.visible` 取代 `status=="active"` 硬过滤，贯穿 memory / gating / graph / context /
+  longterm / consolidate——晋升与门控同样时效感知。
+
+### 新增 — 基准套件 benchmark/（全合成数据，离线）
+
+- 五套：decade（十年记忆：24 故事线 × 5 模拟时点，240 主题 + 24 历史回看 + 36 跨作品）、
+  evidence、feedback、hybrid、recall。
+- GOLD 硬检查（项目/时间/来源/确认/文本/证据逐条核对），违规报告保留并非零退出；
+  compare.py 拒绝跨题集比较。题集不含用户数据，运行边界与指标定义见各套 README。
+
+### 新增 — 文档与测试
+
+- `docs/memory-trust-time.md`：记忆来源与有效期规则 + 可直接运行的隔离演练。
+- 新测试：`test_memory_policy.py` / `test_gating_store.py` / `test_store_safety.py`。
+- `references/data-schema.md` 同步新字段与确认语义；README 补充 v3.22 能力。
+
+### 发布说明
+
+- 版本号从 `3.22.0-local` 归一为 `3.22.0`（`-local` 为本机手动安装期标记，发布退役）。
+- 行尾守恒：24 个仅行尾差异的文件保持远端原字节，不进本次提交；新文件统一 CRLF
+  （11 个交付时混合行尾的文件已归一，二进制文件不动）。
 ## v3.16.1 (2026-12-11) — 修复：并发写丢失 / persona 锁错位 / 损坏静默清库 / 去重吞更正 / 时效未过滤
 
 来源：《Super-Brain v3.16.0 开发者审计报告》SB-01/02/03/05/06。本机逐条复现后修复。

@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sb_policy import visible
+from sb_core import write_locked
 from sb_core import (
     read_memories, write_memories, read_json, write_json, 
     ensure_workspace, get_timestamp, get_workspace_dir, load_config
@@ -196,7 +198,7 @@ def auto_ingest(text, source_session=None, workspace=None):
                 mem_type=_infer_memory_type(point["type"], classification["category"]),
                 entity=_extract_entity(text, point["sentence"]),
                 confidence=adjusted_confidence,
-                source=source_session or "auto_ingest",
+                origin="auto_ingest", source=source_session or "auto_ingest",
                 attributes=attrs,
                 workspace=workspace
             )
@@ -213,7 +215,7 @@ def auto_ingest(text, source_session=None, workspace=None):
             mem_type="context",
             entity="general",
             confidence=perception["value"],
-            source=source_session or "auto_ingest",
+            origin="auto_ingest", source=source_session or "auto_ingest",
             attributes={
                 "content_category": classification["category"],
                 "perception_decision": decision,
@@ -391,7 +393,7 @@ def zero_cost_retrieve(query, workspace=None, limit=5):
     Returns: dict with retrieved memories (token-optimized format)
     """
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = list(visible(memories))
     
     if not active:
         return {"memories": [], "summary": "No memories in workspace"}
@@ -457,6 +459,7 @@ def zero_cost_retrieve(query, workspace=None, limit=5):
     }
 
 
+@write_locked
 def build_index(workspace=None):
     """
     Build the complete retrieval index for zero-cost lookups.
@@ -468,7 +471,7 @@ def build_index(workspace=None):
     
     Call this after batch-ingesting memories for optimal retrieval performance.
     """
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     active = [m for m in memories if m.get("status") == "active"]
     
     # Build/update ternary hashes

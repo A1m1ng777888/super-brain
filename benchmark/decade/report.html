@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Super Brain · 十年记忆回放</title>
+<style>
+:root{color-scheme:light dark;--line:color-mix(in srgb,CanvasText 17%,Canvas);--soft:color-mix(in srgb,CanvasText 5%,Canvas);--sub:color-mix(in srgb,CanvasText 71%,Canvas);--teal:light-dark(#006958,#71dcc1);--rust:light-dark(#a34322,#ffa382)}
+*{box-sizing:border-box}body{max-width:1200px;margin:auto;padding:clamp(16px,4vw,50px);font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;color:CanvasText;background:Canvas}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,4vw,37px);font-weight:650;letter-spacing:.03em;margin:4px 0}h2{font-size:19px;line-height:1.5}small,label,p{color:var(--sub)}
+small{font-size:13px}b{color:var(--teal)}strong{color:var(--rust);font-weight:550}
+header{padding-bottom:20px;border-bottom:2px solid var(--teal)}header b{letter-spacing:.13em;font-size:12px}
+form,#metrics,nav{display:flex;align-items:center;flex-wrap:wrap;gap:12px}form{margin:22px 0 16px}
+label{font-size:13px;flex:1;min-width:110px}select,input,button{font:inherit;color:inherit;background:Canvas;border:1px solid var(--line);border-radius:6px;padding:8px;min-height:42px}
+select,input{display:block;width:100%;margin-top:5px;color:CanvasText;font-size:15px}
+button,select{cursor:pointer}button:disabled{cursor:default;opacity:.4}button:hover:not(:disabled){background:var(--soft)}
+#metrics{font-variant-numeric:tabular-nums;gap:8px 25px;padding:12px 0 20px}#metrics b{font-size:19px}
+main{display:grid;grid-template-columns:1.05fr 1fr;gap:24px;align-items:start}
+#list button{display:grid;width:100%;grid-template-columns:1fr auto;gap:0 8px;text-align:left;border:0;border-radius:0;border-block-end:1px solid var(--line);padding:10px 12px}
+#list small{grid-column:1/-1}#list button[aria-pressed=true]{background:color-mix(in srgb,var(--teal) 9%,Canvas);box-shadow:inset 3px 0 var(--teal)}
+article{background:var(--soft);padding:22px;border-radius:12px;overflow-wrap:anywhere}article h2{margin:6px 0 16px}
+section{background:Canvas;border-radius:8px;padding:13px 16px;margin-bottom:18px}ol{padding-left:24px;margin-bottom:0}li{padding:5px 0 9px}li small{display:block}nav{justify-content:space-between;margin-top:15px}nav button{padding:6px 14px}
+footer{border-top:1px solid var(--line);margin-top:24px;padding-top:12px}
+@media(max-width:760px){main{grid-template-columns:1fr}article{grid-row:1}#list button{font-size:14px}article{padding:15px}label{min-width:42%}}
+</style>
+<header><b>SUPER BRAIN　 /　 DECADE 01</b>
+<h1>林澄的十年记忆</h1>
+<p>虚构的编辑林澄先成为自由撰稿人，后来转行做开发。展开一道题，检查当时能用的证据排在第几位。</p></header>
+<form id="controls">
+<label>题组<select id="group"><option value="main">十年主测</option><option value="history">回看历史</option><option value="transfer">跨作品反馈</option><option value="">全部题组</option></select></label>
+<label>查询年份<select id="year"><option value="">所有年份</option></select></label>
+<label>项目<select id="scope"><option value="">所有项目</option></select></label>
+<label>问法<select id="mode"><option value="">全部问法</option></select></label>
+<label>检索表现<select id="state"><option value="">全部结果</option><option value="miss">前五未找到</option><option value="low">排在第 2–5 位</option><option value="top">排在首位</option><option value="unknown">无确认答案</option><option value="fault">证据违规</option></select></label>
+<label>查找题目<input id="query" type="search" placeholder="如 备份、碰头"></label>
+</form>
+<div id="metrics" aria-live="polite"></div>
+<main><div><div id="list"></div><nav><button id="prev">上一页</button><small id="page"></small><button id="next">下一页</button></nav></div>
+<article id="detail" aria-live="polite"></article></main>
+<footer><p>首位、前五只统计有确认答案的题。无答案题出现候选不代表模型编造答案。排名分数只在同一次检索内可比。全部测试均为合成资料。</p></footer>
+<script type="application/json" id="dataset">__DECADE_JSON__</script>
+<script>
+const el=id=>document.getElementById(id),data=JSON.parse(el("dataset").textContent);
+const evidence=new Map(data.events.map(e=>[e.id,e])),dates=data.dates;
+const names={literal:"原词",spoken:"口语",as_of:"历史原词",original:"反馈原文",new:"新稿提问",contrast:"另一作品"};
+const splits={dev:"开发",holdout:"预留",extra:"附加"};
+const labels={miss:"前五未找到",low:"非首位",top:"首位",unknown:"无确认答案",fault:"违规"};
+const state=r=>r.faults.length?"fault":!r.expected?"unknown":!r.rank?"miss":r.rank===1?"top":"low";
+const year=r=>dates[r.epoch].slice(0,4);
+const node=(tag,text,parent)=>{const n=document.createElement(tag);n.textContent=text;parent.append(n);return n};
+function addOption(key,val,text){el(key).add(new Option(text,val))}
+for(const d of dates)addOption("year",d.slice(0,4),d.slice(0,4));
+for(const w of new Set(data.rows.map(r=>r.workspace)))addOption("scope",w,w);
+function modes(){
+ const old=el("mode").value;
+ el("mode").length=1;
+ for(const m of new Set(data.rows.filter(r=>!el("group").value||r.group===el("group").value).map(r=>r.mode)))addOption("mode",m,names[m]);
+ el("mode").value=old;
+ if(el("mode").selectedIndex<0)el("mode").selectedIndex=0;
+}
+let page=0,filtered=[],size=7;
+function show(r){
+ const view=el("detail");view.replaceChildren();
+ for(const b of el("list").children)b.setAttribute("aria-pressed",String(b.dataset.row===r.id));
+ node("small",dates[r.epoch]+" · "+r.workspace+" · "+r.id,view);
+ node("h2",r.query,view);
+ const box=node("section","",view),answer=evidence.get(r.expected);
+ node("b","目标证据 · "+dates[r.at],box);
+ node("div",answer?answer.text:r.unknown==="inference_only"?"仅有推测，尚无用户确认。":"该日期没有适用的记录。",box);
+ if(answer)node("small",answer.id+" · "+(answer.scope==="*"?"个人共享":answer.scope)+" · "+dates[answer.recorded]+" 录入",box);
+ node("b","实际返回 · "+r.hits.length+" 条",view);
+ if(!r.hits.length)node("p","没有候选",view);
+ const ol=node("ol","",view);
+ for(const h of r.hits){
+  const li=node("li","",ol);
+  node(h.id===r.expected?"b":"span",(h.id===r.expected?"命中 · ":"")+h.text,li);
+  const scope=evidence.get(h.id).scope;
+  node("small",h.id+" · "+(scope==="*"?"个人共享":scope)+" · "+(h.confirmed?"用户确认":"推测")+" · "+h.score.toFixed(3),li);
+ }
+ if(r.faults.length)node("strong",r.faults.join(" / "),view);
+}
+function draw(){
+ const list=el("list");list.replaceChildren();
+ const part=filtered.slice(page*size,(page+1)*size);
+ for(const r of part){
+  const b=node("button","",list);b.dataset.row=r.id;
+  node("small",[year(r),r.workspace,names[r.mode],splits[r.split]].join("  ·  "),b);
+  node("span",r.query,b);node(r.rank===1?"b":r.expected?"strong":"small",r.rank?"第 "+r.rank+" 位":labels[state(r)],b);
+  b.onclick=()=>{show(r);if(matchMedia("(max-width:760px)").matches)el("detail").scrollIntoView({block:"start"})};
+ }
+ if(part.length)show(part[0]);else el("detail").textContent="当前筛选条件下没有题目";
+ el("page").textContent=(part.length?page+1:0)+" / "+Math.ceil(filtered.length/size);
+ el("prev").disabled=page===0;el("next").disabled=(page+1)*size>=filtered.length;
+}
+function filter(){
+ const match=(key,value)=>!el(key).value||el(key).value===value;
+ const q=el("query").value.trim().toLowerCase();
+ filtered=data.rows.filter(r=>match("group",r.group)&&match("year",year(r))&&match("scope",r.workspace)&&match("mode",r.mode)&&match("state",state(r))&&(r.query+" "+r.id).toLowerCase().includes(q));
+ filtered.sort((a,b)=>Number(!a.expected)-Number(!b.expected)||(a.rank||0)-(b.rank||0));
+ const m=el("metrics"),n=filtered.filter(r=>r.expected).length;m.replaceChildren();
+ for(const [label,value] of [["题目",filtered.length],["首位命中",filtered.filter(r=>r.rank===1).length],["前五命中",filtered.filter(r=>r.rank).length],["无确认答案",filtered.length-n]]){
+  const item=node("span",label+"　",m);node("b",label.endsWith("命中")?(n?value+" / "+n:"—"):value,item);
+ }
+ page=0;draw();
+}
+el("controls").onsubmit=e=>e.preventDefault();
+el("controls").oninput=e=>{if(e.target.id==="group")modes();filter()};
+el("prev").onclick=()=>{page--;draw()};el("next").onclick=()=>{page++;draw()};modes();filter();
+</script></html>

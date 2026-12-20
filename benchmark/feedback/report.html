@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>纠正与复用 · Super Brain 3.22</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f2;color:#172f30;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1060px,93%);margin:34px auto}header{display:flex;align-items:center;justify-content:space-between;color:#326c60;font-size:13px;letter-spacing:.08em}
+h1,h2,h3,p{margin:0 0 10px}h1{margin:16px 0 4px;font-size:clamp(25px,4vw,36px)}h2{font-size:22px}h3{font-size:15px;color:#4c6362}
+section,article{padding:20px;background:white;border:1px solid #dbe2dc;border-radius:12px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.grid article{margin:10px 0}b{font-size:26px;font-weight:650;font-variant-numeric:tabular-nums}
+small,.hint{color:#546765;font-size:14px}strong{color:#155f52}strong.conflict{color:#993d23}strong.insufficient{color:#685429}
+nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:20px 0 12px}
+button,select{font:inherit;border:1px solid #b8c9c1;padding:7px 10px;border-radius:7px;max-width:100%;background:white;color:inherit;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#195b51;color:white}#count{margin-left:auto}
+blockquote{margin:8px 0;padding:10px 14px;background:#edf5f1;border-left:3px solid #549b8a;overflow-wrap:anywhere}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.duo>div{background:#f5f6f2;padding:16px;border-radius:8px;overflow-wrap:anywhere}
+#detail{min-height:300px}#detail small{display:block;overflow-wrap:anywhere}
+@media(max-width:700px){.grid,.duo{grid-template-columns:1fr;gap:7px}.grid article{margin:0;padding:12px 16px}.grid b{font-size:22px}section{padding:14px}#count{margin-left:0}header{letter-spacing:0}}
+</style>
+<style>
+body{background:#f2f4ef}main{max-width:1050px}
+.stat{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:20px}
+.stat article{margin:0;padding:12px 18px}.stat small{display:block}
+#result{border-top:4px solid #24745d}#result.none{border-color:#809190}#result.review,#result.conflict{border-color:#c38235}
+#result b{font-size:23px}#events div+div{border-top:1px solid #dfdfd9;margin-top:12px;padding-top:12px}
+#events p{font-size:17px;margin:4px 0}#result strong{display:block;margin-bottom:10px}
+label{display:flex;flex-direction:column;gap:3px;min-width:0}select{max-width:100%}
+@media(max-width:700px){.stat{grid-template-columns:1fr 1fr}label{width:100%}}
+</style>
+<main>
+<header><span>SUPER BRAIN　/　3.22</span><span>本地回放 · 合成数据</span></header>
+<h1>这次的修改，下次还要沿用吗？</h1>
+<p class="hint">选一种任务，再切换情形，观察新稿、局部例外和时间变化如何影响纠正。以下为已运行的测试结果，不会改动记忆。</p>
+<div class="stat" id="stats"></div>
+<nav><label>任务类型<select id="scene"></select></label><label>测试情形<select id="scenario"></select></label>
+<small id="count"></small><button id="prev">上一条</button><button id="next">下一条</button></nav>
+<section>
+<h2 id="title"></h2>
+<p class="hint" id="scope"></p>
+<div class="duo"><div><h3>测试中写入的纠正</h3><div id="events"></div></div>
+<div id="result"></div></div>
+</section>
+<h3>对照查看</h3><nav id="pairs"></nav>
+<p id="extra" class="hint"></p>
+</main>
+<script>
+const data=__REPLAY__;
+const $=id=>document.getElementById(id);
+const desc={same_item:"只改本稿 · 当前稿",different_item:"只改本稿 · 下一稿",no_item:"未说明是哪一稿",new_draft:"明确复用 · 新稿",approved_alias:"已确认的场景别名",different_project:"相同任务 · 换项目",different_aspect:"同一场景 · 换属性",unrelated_scene:"无关的场景",unapproved_nearby:"相似但未确认",before_start:"尚未生效",last_valid_day:"有效期最后一天",expired:"已过期",before_revision:"更正生效前",revision_day:"更正生效当日",revision_expired:"新版过期后",exception_here:"单稿例外 · 当稿",exception_elsewhere:"单稿例外 · 其他稿",conflicting_rules:"两条纠正冲突",conflict_resolved:"撤销冲突项后",before_review:"复核日前",review_due:"复核日到达",withdrawn:"已撤销",withdrawal_history:"回看撤销之前"};
+const label={apply:"可以沿用",none:"不带入",review:"需要复核",conflict:"存在冲突"};
+const explain={apply:"仅把当前适用的偏好和来源标识带入任务。",none:"该任务没有生效且适用的纠正。",review:"到达复核日，等待重新确认。",conflict:"同一范围存在不同偏好，需要澄清。"};
+const add=(p,t,v)=>{const el=document.createElement(t);el.textContent=v;p.append(el);return el};
+for(const k in label){const card=add($("stats"),"article","");add(card,"small",label[k]);add(card,"b",String(data.totals[k]))}
+for(const v of new Set(data.rows.map(r=>r.scene)))$("scene").add(new Option(v,v));
+for(const v of new Set(data.rows.map(r=>r.case)))$("scenario").add(new Option(desc[v],v));
+function draw(){
+ const r=data.rows.find(row=>row.scene===$("scene").value&&row.case===$("scenario").value);
+ $("count").textContent=(data.rows.indexOf(r)+1)+" / "+data.rows.length;
+ $("title").textContent=r.task+" · "+r.aspect;
+ $("scope").textContent=[r.on,r.other_project?"其他项目":"原项目",r.item==="draft-1"?"稿件一":r.item?"稿件二":"未指定稿件"].join("　/　");
+ const log=$("events");log.replaceChildren();
+ for(const e of r.events){
+  const box=add(log,"div","");
+  add(box,"small",e.ref+"　"+e.start+(e.end?" 至 "+e.end:"")+(e.review?"　复核 "+e.review:""));
+  add(box,"p",e.quote||("撤销记录 "+(r.case==="conflict_resolved"?"C":"A")));
+  if(e.quote)add(box,"small",e.item?"仅限稿件一":e.ref==="B"?"取代原记录 A":"同场景可复用")
+ }
+ const res=$("result");res.replaceChildren();res.className=r.status;
+ add(res,"h3","当前任务的判断");add(res,"b",label[r.status]);
+ if(r.prefer)add(res,"blockquote",r.prefer);
+ add(res,"p",explain[r.status]);
+ if(r.refs.length)add(res,"small","依据　"+r.refs.join("、"));
+ if(r.suggested)add(res,"p","可能与“"+r.scene+"”相关，需用户确认。相似度 "+r.score+"。");
+ if(r.case==="revision_expired")add(res,"p","旧版已被替代，不会自动恢复。");
+}
+for(const k of ["different_item","new_draft","unapproved_nearby","exception_here","conflicting_rules","revision_day","revision_expired","review_due"]){
+ const btn=add($("pairs"),"button",desc[k]);btn.onclick=()=>{$("scenario").value=k;draw()}
+}
+function step(n){let i=data.rows.findIndex(r=>r.scene===$("scene").value&&r.case===$("scenario").value);
+ const r=data.rows[(i+n+data.rows.length)%data.rows.length];$("scene").value=r.scene;$("scenario").value=r.case;draw()}
+$("scene").onchange=$("scenario").onchange=draw;$("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
+$("extra").textContent=data.semantic?"语义模式在 12 个相近场景中提出 "+data.totals.unapproved_nearby_suggested+" 个复核建议，在 12 个无关场景中提出 "+data.totals.unrelated_scene_suggested+" 个。建议不会自动成为规则。":"本次使用标准库模式，未启用语义建议。";
+$("scenario").value="new_draft";draw();
+</script></html>

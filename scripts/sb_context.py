@@ -27,6 +27,7 @@ from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sb_policy import visible
 from sb_core import read_memories, write_json, read_json, ensure_workspace, get_timestamp, get_workspace_dir
 from sb_search import tokenize, tf_idf_cosine_similarity, ternary_hash, ternary_similarity
 
@@ -46,7 +47,7 @@ def topic_cluster(workspace=None, num_clusters=None, min_similarity=0.3):
     Returns: dict with clusters list and statistics
     """
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = list(visible(memories))
     
     if not active:
         return {"clusters": [], "total_memories": 0}
@@ -174,7 +175,7 @@ def trace_thread(topic_or_memory_id, workspace=None, max_depth=10):
     Returns: dict with thread memories and metadata
     """
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = list(visible(memories))
     
     # Determine starting point
     if topic_or_memory_id.startswith("mem_"):
@@ -367,7 +368,7 @@ def get_topic_context(topic, workspace=None, limit=10):
 def get_context_stats(workspace=None):
     """Get context memory statistics."""
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = list(visible(memories))
     
     # Count unique dates (sessions)
     dates = set(m.get("timestamp", "")[:10] for m in active if m.get("timestamp"))

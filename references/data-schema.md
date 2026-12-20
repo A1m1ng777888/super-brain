@@ -26,7 +26,12 @@ Stored in `workspaces/{workspace}/memories.json` as a JSON array.
   "valid_from": "2023-01-01",
   "valid_until": "2025-12-31",
   "replaces": "mem_xxx",
-  "replaced_by": "mem_yyy"
+  "replaced_by": "mem_yyy",
+  "superseded_on": "2025-06-15",
+  "provenance": "verified | inferred | reasoning_step | unknown",
+  "provenance_source": "unknown | user_statement | system_inference | auto_ingest | document | reasoning_capture",
+  "confirmed_by_user": false,
+  "evidence_ref": "message-id or local document location"
 }
 ```
 
@@ -51,6 +56,14 @@ Stored in `workspaces/{workspace}/memories.json` as a JSON array.
 | `valid_until` | ISO date | (v2.1.0) When the fact ceased to be true, null = still ongoing |
 | `replaces` | string | (v2.1.0) Memory ID this memory supersedes |
 | `replaced_by` | string | (v2.1.0) Memory ID that superseded this memory |
+| `superseded_on` | ISO date | (v3.22.0) Successor's first effective day; the old record yields on this day (computed at query time) |
+| `provenance` | enum | (v3.7; semantics changed in v3.22.0) `verified` requires explicit user confirmation; otherwise inferred / reasoning_step / unknown |
+| `provenance_source` | enum | (v3.22.0) Claim origin: unknown / user_statement / system_inference / auto_ingest / document / reasoning_capture |
+| `confirmed_by_user` | bool | (v3.22.0) The client recorded an explicit user confirmation; requires a nonempty `evidence_ref` |
+| `evidence_ref` | string | (v3.22.0) Evidence reference (message ID / document location); nonempty, authenticity not verified by the system |
+| `cancelled_at` / `cancelled_replacement_of` | ISO 8601 / string | (v3.22.0) Audit fields on a cancelled pending replacement (archived, not deleted) |
+
+> Query-time view: records without `confirmed_by_user` are downgraded to "pending review" on read; the original labels remain visible as `legacy_provenance` / `legacy_provenance_source`. The on-disk JSON is not rewritten.
 
 ### Temporal Validity (v2.1.0)
 
@@ -70,6 +83,15 @@ Memory B: valid_from=2025-06-15, valid_until=null, status=active, replaces=mem_A
 **Conflict detection:** When `valid_from` is provided and temporal config is enabled,
 the system checks for overlapping time ranges on the same entity+type and warns.
 
+**v3.22.0 scheduling rules:** A replacement takes effect on its `valid_from` day, never on
+scheduling. The target gets `superseded_on` (= successor's `valid_from`) and is only marked
+`superseded` when that day arrives. End dates are inclusive. `memory cancel-replacement`
+withdraws a pending leaf version and restores its predecessor (audit trail kept).
+Search / context / promotion filter by effective window (`sb_policy.visible`);
+`--as-of YYYY-MM-DD` reconstructs what was effective on a past date (no access-count writes;
+undated records do not participate). Linked records cannot be merged or have their dates
+edited in place; editing content invalidates its confirmation.
+
 ### Memory Types
 
 | Type | Use Case | Example |
@@ -84,13 +106,18 @@ the system checks for overlapping time ranges on the same entity+type and warns.
 
 ### Confidence Guidelines
 
-| Range | Meaning | Source |
-|-------|---------|--------|
-| 0.95-1.0 | Explicit user statement | User directly stated this |
-| 0.8-0.94 | Strong inference | Clearly implied by user behavior or words |
-| 0.6-0.79 | Moderate inference | Inferred from context |
-| 0.3-0.59 | Weak inference | Uncertain, needs confirmation |
-| 0.0-0.29 | Very uncertain | Auto-archived by self-check |
+Confidence expresses the writer's certainty about the content. Since v3.22.0 it is
+**independent of user confirmation**: `provenance = verified` can only be established by
+explicit `--confirmed-by-user --evidence-ref`. High confidence no longer auto-upgrades a
+record to "verified"; legacy records are downgraded to "pending review" at query time.
+
+| Range | Meaning |
+|-------|---------|
+| 0.95-1.0 | Writer very certain (still needs explicit confirmation to be marked verified) |
+| 0.8-0.94 | Strong inference |
+| 0.6-0.79 | Moderate inference |
+| 0.3-0.59 | Weak inference, needs confirmation |
+| 0.0-0.29 | Very uncertain, auto-archived by self-check |
 
 ---
 

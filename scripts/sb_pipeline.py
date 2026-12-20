@@ -27,6 +27,7 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sb_core import write_locked
 from sb_core import read_json, write_json, ensure_workspace, get_timestamp, load_config
 from sb_search import tokenize, tf_idf_cosine_similarity
 
@@ -325,6 +326,7 @@ def get_pipeline_stats(workspace=None):
 # v3.1.0: Hard Delete Lifecycle (退场生命周期)
 # ===================================================================
 
+@write_locked
 def cleanup_memories(workspace=None, dry_run=False, force=False):
     """
     v3.1.0: Clean up decayed memories with a staged lifecycle.
@@ -342,10 +344,9 @@ def cleanup_memories(workspace=None, dry_run=False, force=False):
     Returns:
         dict with cleanup report
     """
-    from sb_memory import read_memories, write_memories
-    import shutil
+    from sb_core import read_memories, write_memories
     
-    memories = read_memories(workspace)
+    memories = read_memories(workspace, strict=True)
     ws_dir = ensure_workspace(workspace)
     now = datetime.now(timezone.utc)
     

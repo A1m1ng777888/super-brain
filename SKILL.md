@@ -1,13 +1,28 @@
 ---
 name: super-brain
-version: v3.16.1
-released: 2026-12-11
+version: v3.22.0
+released: 2026-12-20
 author: A1m1ng777888
 license: MIT
 description: "Super Brain 超脑 —— 跨会话长期记忆与认知增强系统。能力：语义检索记忆（中文/错别字容错）、记忆入库与意图分类、知识图谱、纠缠场关联挖掘、推理总结、健康自检。何时加载：对话开始时召回相关历史；用户说「之前/上次/那个/我们聊过」；用户分享偏好、决策、目标需要入库；需要找关联概念或做总结推理；阶段任务收尾做健检。关键词：超脑、记忆、记忆库、召回、入库、图谱、纠缠、推理、自检。"
 ---
 
-# Super Brain (超脑) — 认知增强技能 v3.16.1
+# Super Brain (超脑) — 认知增强技能 v3.22.0
+
+
+## v3.22.0 新增
+
+默认 BM25，显式指定语义检索时使用可选的本地模型（离线，无网络调用）。旧数据按原状保留；没有来源的旧记录不能直接说成用户已确认。
+
+- 查询旧称、时间和原文时使用 memory recall，可附 --as-of YYYY-MM-DD 或 --semantic。仅把 quoted 作为待核对的引文，别名建议需用户确认。核对明确属性可使用 memory evidence。
+- 用户纠正写法时区分单稿和长期适用范围。memory feedback record 未带 --confirm 时只预览。仅在用户明确确认内容和范围，且有真实来源时使用 --confirm --ref。单稿使用 --item，明确同场景复用才用 --reuse。
+- 有已知场景时可使用 memory context 附 --scene 和可选 --item，检查 feedback。只在 apply 时参考相应偏好，review 或 conflict 须复核。避免把纠正当成一般事实或跨项目偏好。
+
+从目标项目目录运行以下命令验证版本。后续旧版说明中的功能沿用原有接口。
+
+~~~bash
+python -B -X utf8 scripts/superbrain.py version
+~~~
 
 ## 概述
 

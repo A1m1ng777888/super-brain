@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>口语与别名回放 · Super Brain 3.21</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f2;color:#172f30;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1060px,93%);margin:34px auto}header{display:flex;align-items:center;justify-content:space-between;color:#326c60;font-size:13px;letter-spacing:.08em}
+h1,h2,h3,p{margin:0 0 10px}h1{margin:16px 0 4px;font-size:clamp(25px,4vw,36px)}h2{font-size:22px}h3{font-size:15px;color:#4c6362}
+section,article{padding:20px;background:white;border:1px solid #dbe2dc;border-radius:12px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.grid article{margin:10px 0}b{font-size:26px;font-weight:650;font-variant-numeric:tabular-nums}
+small,.hint{color:#546765;font-size:14px}strong{color:#155f52}strong.conflict{color:#993d23}strong.insufficient{color:#685429}
+nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:20px 0 12px}
+button,select{font:inherit;border:1px solid #b8c9c1;padding:7px 10px;border-radius:7px;max-width:100%;background:white;color:inherit;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#195b51;color:white}#count{margin-left:auto}
+blockquote{margin:8px 0;padding:10px 14px;background:#edf5f1;border-left:3px solid #549b8a;overflow-wrap:anywhere}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.duo>div{background:#f5f6f2;padding:16px;border-radius:8px;overflow-wrap:anywhere}
+#detail{min-height:300px}#detail small{display:block;overflow-wrap:anywhere}
+@media(max-width:700px){.grid,.duo{grid-template-columns:1fr;gap:7px}.grid article{margin:0;padding:12px 16px}.grid b{font-size:22px}section{padding:14px}#count{margin-left:0}header{letter-spacing:0}}
+</style>
+<main>
+<header><span>SUPER BRAIN　/　3.21</span><span>合成评测 · 本地回放</span></header>
+<h1>换个称呼，还能找到同一段记忆吗？</h1>
+<p>已确认的别名可以用于查证事实。语义匹配只引用原文，仍需核对它是否回答了问题。</p>
+<div class="grid" id="metrics"></div>
+<nav id="groups"></nav>
+<p class="hint" id="desc"></p>
+<nav><select id="filter" aria-label="筛选"><option value="">全部结果</option><option value="missing">有依据但未答</option><option value="quoted">需核对的原文</option><option value="supported">已确认</option><option value="ambiguous">需澄清</option><option value="conflict">存在冲突</option><option value="insufficient">证据不足</option></select>
+<small id="count"></small><button id="prev">上一题</button><button id="next">下一题</button></nav>
+<select id="pick" aria-label="选择问题"></select>
+<section id="detail" aria-live="polite"></section>
+<p class="hint">同一主题在多个时间点重复出现。题目不代表真实使用频率。首次引用的别名、项目、人物及记录均为虚构测试数据。</p>
+</main>
+<script>
+const data=__DATA__;
+const $=id=>document.getElementById(id);
+const names={project:"项目与别名",legacy:"旧口语",dev:"开发组",holdout:"预留组",foils:"混淆题",prior:"上版回归"};
+const note={project:"检查生效时间、昵称碰撞、项目隔离与计划。第一题已预先提供“别名：大脑项目”这条确认记录。",legacy:"保留 v3.19 原题和案例编号，查看哪些改写已能找回原文。",dev:"8 个开发主题，每个主题各有一个可答问题和一个缺属性问题。",holdout:"8 个预留主题在实现后首次运行，与开发组使用相似的提问类型。",foils:"早期试验暴露问题后追加的开发反例，包含地点、语种和子物件变化。",prior:"逐题复查 v3.20 的单属性场景。原文引用与已确认取值分别统计。"};
+const labels={supported:"有据可答",quoted:"引用原文，需核对",conflict:"存在冲突",insufficient:"证据不足",ambiguous:"需澄清"};
+const why={confirmed_alias:"别名已确认",confirmed_literal:"原文给出单一取值",plan_only:"仅说明计划，未证实执行",semantic_quote:"语义相关，原文包含对应类型的信息",unmatched_qualifier:"无法确认问题中的限定条件",no_matching_evidence:"未找到匹配证据",no_confirmed_value:"没有已确认取值",unsupported_question:"未识别所需属性",attribute_not_supported:"首条记录未提供所问属性",competing_evidence:"有多个相近候选",multiple_entities:"名称指向多个对象",multiple_values:"存在多个有效取值",unclear_statement:"内容不明确",unresolved_attribute:"无法确定属性",weak_or_uncertain:"相似度不足或陈述不确定",no_explicit_name_link:"没有明确的名称关联"};
+function add(parent,tag,text,cls=""){const el=document.createElement(tag);el.textContent=text;el.className=cls;parent.append(el);return el}
+for(const [title,rows] of [["项目判断符合预期",data.project.rows],["旧口语找回原文",data.legacy.rows.filter(r=>r.expected==="quoted")],["新增口语找回原文",[...data.dev.rows,...data.holdout.rows].filter(r=>r.expected==="quoted")]]){
+ const card=add($("metrics"),"article","");add(card,"h3",title);add(card,"b",rows.filter(r=>r.correct).length+" / "+rows.length);
+}
+let key="project",list=[],pos=0;
+for(const k in names){
+ const btn=add($("groups"),"button",names[k]+" · "+data[k].rows.length);btn.id=k;
+ btn.onclick=()=>{key=k;for(const id in names)$(id).setAttribute("aria-pressed",k===id);$("filter").value="";$("desc").textContent=note[k];filter()};
+}
+function filter(){
+ const f=$("filter").value;
+ list=data[key].rows.filter(r=>f==="missing"?["quoted","supported"].includes(r.expected)&&!r.answer:!f||r.status===f);
+ $("pick").replaceChildren();list.forEach((r,i)=>$("pick").add(new Option((i+1)+" · "+r.question,i)));show(0)
+}
+function show(i){
+ const box=$("detail"),n=list.length;box.replaceChildren();
+ for(const id of ["prev","next","pick"])$(id).disabled=!n;
+ pos=n?(i+n)%n:0;$("count").textContent=n?((pos+1)+" / "+n):"0 / 0";
+ if(!n){add(box,"p","本组没有符合筛选条件的题目。");return}
+ $("pick").selectedIndex=pos;const r=list[pos];add(box,"small",names[key]+"　·　"+(r.date||r.id));
+ add(box,"h2",r.question);add(box,"strong",labels[r.status],r.status);
+ if(r.answer)add(box,"blockquote",r.answer);
+ add(box,"p",why[r.reason]||r.reason);
+ const duo=add(box,"div","","duo");const a=add(duo,"div",""),b=add(duo,"div","");
+ add(a,"h3","本次依据");const cited=new Set([...(r.bindings||[]),...(r.evidence||[])]);
+ for(const ref of cited)add(a,"p",(r.bindings.includes(ref)?"名称关联":"记录")+" · "+ref+"　"+data[key].sources[ref]);
+ if(!cited.size)add(a,"small",key==="prior"?"本组只展示复查判定和返回内容。":"没有直接引用。");
+ add(b,"h3","题目标注");add(b,"p",labels[r.expected]);
+ if(r.span)add(b,"small","应包含　"+r.span);
+ if(r.faults?.length)add(b,"strong",r.faults.join(" / "),"conflict");
+}
+$("filter").onchange=filter;$("pick").onchange=()=>show(Number($("pick").value));
+$("prev").onclick=()=>show(pos-1);$("next").onclick=()=>show(pos+1);$("project").click();
+</script></html>

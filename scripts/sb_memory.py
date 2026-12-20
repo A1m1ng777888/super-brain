@@ -11,17 +11,18 @@ Author: A1m1ng777888
 import sys
 import os
 import re
-import functools
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import sb_policy as policy
 from sb_core import (
+    write_locked,
     generate_id, get_timestamp, read_memories, write_memories,
     read_graph, write_graph, update_meta, print_json, print_table,
     ensure_workspace, load_config, read_json, write_json, get_workspace_dir,
     read_persona_memories, write_persona_memories, get_persona_workspace_dir,
-    workspace_lock, persona_lock, bump_access_stats, CorruptStoreError
+    bump_access_stats, CorruptStoreError
 )
 from sb_search import (
     simhash, search_memories, find_duplicates,
@@ -32,31 +33,6 @@ from sb_search import (
 from sb_gating import compute_salience, is_promoted, _audit_log, _cap_enforce, DEFAULT_CAP
 # v1.0.0: 遗忘治理（实验 1 结论落地：软切降权，不降级检索算法）
 from sb_forgetting import compute_project_stats, get_memory_weight
-
-
-def _write_locked(func):
-    """写事务装饰器：把整个 read→modify→write 序列包进跨进程锁。
-
-    2026-08-30 并发安全修复：DSH / WorkBuddy / tdai-memory 三客户端并发写同一份库时，
-    原子写只防文件损坏，防不了 lost update。锁必须覆盖完整事务（读→改→写），
-    因此挂在事务函数层而非 write_json 层。锁进程内可重入（auto_store→add_memory
-    嵌套安全）。要求 workspace 以 kwargs 传递（现有全部调用方均如此）。
-
-    v3.16.1 (SB-02)：锁按**实际写入目标**选取，而不是按调用方传参。
-    原版一律 workspace_lock(kwargs["workspace"])，而 persona=True 分支写的是
-    get_persona_workspace_dir() 指向的另一个目录——CLI 传 persona=True、
-    适配器传 workspace="persona"，两者写同一份文件却锁不同目录，并发写丢失。
-    现在 persona 分支走 persona_lock()（锁 config.persona_workspace_path 真实目录）。
-    """
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        if kwargs.get("persona"):
-            with persona_lock():
-                return func(*args, **kwargs)
-        ws = kwargs.get("workspace")
-        with workspace_lock(ws):
-            return func(*args, **kwargs)
-    return wrapper
 
 
 # Memory types
@@ -82,7 +58,7 @@ DEDUPE_SIMHASH_THRESHOLD = 0.95
 # v3.7: provenance labels — Karpathy "召唤的幽灵" 落地
 # 在 get_context 输出中标注每条记忆的可信度来源
 PROVENANCE_LABELS = {
-    "verified": "✅已验证",
+    "verified": "用户已确认",
     "inferred": "🧠推断",
     "reasoning_step": "🔗推理步骤",
     "unknown": "❓未标注"
@@ -140,38 +116,17 @@ def _signature_diff(old_sig, new_sig):
 
 
 def compute_provenance(mem):
-    """
-    v3.7: 根据 confidence + type 自动判定记忆的来源可信度等级。
-    Karpathy LLM=召唤的幽灵 → 诚实标注而非伪装事实。
-
-    返回 (provenance, provenance_source, confidence_adjustment)
-    - provenance: verified / inferred / reasoning_step / unknown
-    - provenance_source: user_statement / system_inference / reasoning_capture / auto_ingest
-    - confidence_adjustment: multiplier for original confidence (仅在 downgrade 时有效)
-    """
-    mem_type = mem.get("type", "fact")
-
-    # reasoning_intermediate 始终标为推理步骤——它可能是幽灵
-    if mem_type == "reasoning_intermediate":
-        return ("reasoning_step", "reasoning_capture", 1.0)
-
-    conf = float(mem.get("confidence", 0.5))
-
-    if conf >= 0.9:
-        return ("verified", "user_statement", 1.0)       # 用户直述，不需要调整
-    elif conf >= 0.7:
-        return ("inferred", "system_inference", 1.0)      # 强推断，保持原置信度
-    elif conf >= 0.5:
-        return ("inferred", "auto_ingest", 1.0)           # 自动入库，保持
-    else:
-        return ("unknown", "system_inference", 1.0)       # 低置信度，不调整数字但标来源
+    """Compatibility tuple. Only explicit confirmation can establish provenance."""
+    view = policy.public_record(mem)
+    return view.get("provenance", "unknown"), view.get("provenance_source", "unknown"), 1.0
 
 
-@_write_locked
+@write_locked
 def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
                source=None, attributes=None, tags=None, workspace=None,
                valid_from=None, valid_until=None, replaces=None,
-               persona=False, dedupe=False):
+               persona=False, dedupe=False, *, origin="unknown",
+               confirmed_by_user=False, evidence_ref=None):
     """
     Add a new memory to the store.
 
@@ -196,10 +151,10 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
         valid_until: ISO date string (e.g. "2025-12-31") — when this fact ceased to be true
         replaces: Memory ID of an older memory this one supersedes
         
-    When replaces is provided, the old memory is marked as 'superseded'
-    and linked via replaced_by. Conflict detection warns on overlapping
-    temporal ranges for the same entity+type.
-    
+    Origin identifies the speaker, source identifies the writing client.
+    Confirmation is explicit and requires a reference. Dates are local calendar
+    days. A replacement takes effect on its start day, never on scheduling.
+
     Returns the created memory dict.
     """
     if mem_type not in MEMORY_TYPES:
@@ -218,16 +173,19 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
         memories = read_memories(workspace, strict=True)
     config = load_config()
 
-    # v3.12.2（阶段2-B 时态启用）：valid_from 缺省锚定创建日期。
-    # 动机：字段与冲突检测/过期降权（×0.85）机制 v2.1.0 就在，但生产库
-    # 全量 valid_from=None——时态层整体休眠。默认锚定后：
-    #   - 同 entity+type 的时间重叠检查（需要双方都有 valid_from）真正生效；
-    #   - 每条记忆有「生效起点」，supersede 链（valid_until）有可对齐的锚。
-    # 风险面：valid_from 单独存在不触发任何检索惩罚（惩罚只看 valid_until），
-    # 零行为回归。存量记忆由 backfill_valid_from.py 一次性回填。
-    if valid_from is None and config.get("temporal", {}).get("enabled", True):
-        from datetime import datetime as _dt  # 本文件 datetime 均为函数内局部导入，此处保持同风格
-        valid_from = _dt.now().strftime("%Y-%m-%d")
+    provenance = policy.attribution(mem_type, origin, confirmed_by_user, evidence_ref)
+    today = policy.today()
+    explicit_start = valid_from is not None
+    policy.check_window(valid_from, valid_until)
+    if not explicit_start and (replaces or config.get("temporal", {}).get("enabled", True)):
+        # Expired imports with no start retain an unknown start, never a reversed range.
+        if not valid_until or valid_until >= today:
+            valid_from = today
+    target = None
+    if replaces is not None:
+        if not replaces or not valid_from:
+            raise policy.MemoryPolicyError("Replacement requires a target and an effective date")
+        target = policy.replace_target(memories, replaces, valid_from)
 
     # Merge default attributes with provided ones
     default_attrs = TYPE_DEFAULTS.get(mem_type, {}).copy()
@@ -254,6 +212,9 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
     #      SimHash 对「30集→31集」这类单字差异不敏感（实测 sim=0.938），
     #      一旦越过阈值就会把数值更正当重复吞掉。相似度只用于**提示**差异，
     #      不作为「内容等价」的判据。
+    def _notice(message):
+        print(message, file=sys.stderr)
+
     if dedupe and not replaces:
         try:
             from sb_search import simhash_similarity as _sh_sim
@@ -266,30 +227,39 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
                     continue
                 if _ex.get("type") != mem_type:
                     continue
+                # A repeated implicit "now" can reuse a still-current record across days.
+                if _ex.get("valid_until") != valid_until:
+                    continue
+                if _ex.get("replaced_by") and not policy.is_effective(_ex, today):
+                    continue
+                if _ex.get("valid_from") != valid_from and (
+                        explicit_start or not policy.is_effective(_ex, today)):
+                    continue
+                view = policy.public_record(_ex)
+                if any(view.get(key) != value for key, value in provenance.items()):
+                    continue
                 if _sh_sim(sh, _ex.get("simhash") or 0) < DEDUPE_SIMHASH_THRESHOLD:
                     continue
                 ex_sig = _critical_signature(_ex.get("content", ""))
                 if ex_sig != new_sig:
-                    print(f"  ⓘ 相似但关键信息不同（{_ex['id']}），不视为重复："
+                    _notice(f"  ⓘ 相似但关键信息不同（{_ex['id']}），不视为重复："
                           f"{_signature_diff(ex_sig, new_sig)}")
                     continue
-                print(f"  ⓘ 幂等写入：已存在高度相似记忆 {_ex['id']}"
+                _notice(f"  ⓘ 幂等写入：已存在高度相似记忆 {_ex['id']}"
                       f"（simhash >= {DEDUPE_SIMHASH_THRESHOLD}），跳过新增。")
                 # 不修改原对象：加下划线前缀的副本字段，避免污染落盘数据
-                hit = dict(_ex)
+                hit = dict(view)
                 hit["_dedupe_hit"] = True
                 return hit
         except (ImportError, TypeError, ValueError) as e:
-            print(f"  ⚠ 幂等写入检查跳过：{e}")
+            _notice(f"  ⚠ 幂等写入检查跳过：{e}")
 
-    # --- Temporal: handle replaces (v2.1.0) ---
-    if replaces:
-        # Link to old memory — mark it superseded
-        for old_mem in memories:
-            if old_mem["id"] == replaces and old_mem.get("status") == "active":
-                old_mem["status"] = "superseded"
-                old_mem["replaced_by"] = new_id  # R10: 用真实 ID，不用 placeholder
-                break
+    if target is not None:
+        target["replaced_by"] = new_id
+        target["superseded_on"] = valid_from
+        if valid_from <= today:
+            target["status"] = "superseded"
+            target["workspace_promoted"] = False
 
     # --- Temporal: conflict detection (v2.1.0) + R11 内容相似度 ---
     conflict = False
@@ -297,6 +267,8 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
     if config.get("temporal", {}).get("conflict_detection", True):
         entity_key = (entity or "general").lower()
         for existing in memories:
+            if existing is target:
+                continue
             if existing.get("entity", "").lower() != entity_key:
                 continue
             if existing.get("type") != mem_type:
@@ -309,7 +281,7 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
                 sim = simhash_similarity(sh, existing.get("simhash") or 0)
                 if sim >= 0.85:
                     if config.get("temporal", {}).get("conflict_overlap_warning", True):
-                        print(f"  ⚠ Near-duplicate content with memory {existing['id']} (sim={sim:.3f})")
+                        _notice(f"  ⚠ Near-duplicate content with memory {existing['id']} (sim={sim:.3f})")
                     conflict = True
                     # v3.8.7: 记录 conflict score，auto-replace 仅对 ≥0.95 生效
                     conflict_score = sim
@@ -317,7 +289,7 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
                     if sim >= 0.95:
                         break  # 极高相似，立即截断（无需继续检查其他记忆）
             except (ImportError, TypeError, ValueError) as e:
-                print(f"  ⚠ SimHash conflict check skipped: {e}")
+                _notice(f"  ⚠ SimHash conflict check skipped: {e}")
             except Exception:
                 pass
             # 时间重叠检查（需要双方都有 valid_from）
@@ -328,10 +300,10 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
             new_until = valid_until or "9999-12-31"
             if valid_from <= ex_until and new_until >= ex_from:
                 if config.get("temporal", {}).get("conflict_overlap_warning", True):
-                    print(f"  ⚠ Temporal overlap detected with memory {existing['id']}")
-                    print(f"    Existing: {existing.get('valid_from', '?')} → {existing.get('valid_until', 'ongoing')}")
-                    print(f"    New:      {valid_from} → {valid_until or 'ongoing'}")
-                    print(f"    Tip: use --replaces {existing['id']} if this supersedes the old fact.")
+                    _notice(f"  ⚠ Temporal overlap detected with memory {existing['id']}")
+                    _notice(f"    Existing: {existing.get('valid_from', '?')} → {existing.get('valid_until', 'ongoing')}")
+                    _notice(f"    New:      {valid_from} → {valid_until or 'ongoing'}")
+                    _notice(f"    Tip: use --replaces {existing['id']} if this supersedes the old fact.")
                 conflict = True
                 break
 
@@ -374,11 +346,7 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
     memory["salience"] = compute_salience(memory, effective_ws)
     memory["workspace_promoted"] = is_promoted(memory, effective_ws)
 
-    # v3.7: provenance 自动标注 — 诚实区分验证过 vs 推断 vs 推理步骤
-    provenance, provenance_source, _ = compute_provenance(memory)
-    memory["provenance"] = provenance
-    memory["provenance_source"] = provenance_source
-
+    memory.update(provenance)
     memories.append(memory)
     # v3.8.0: persona 层走独立写入路径
     if persona:
@@ -407,7 +375,7 @@ def add_memory(content, mem_type="fact", entity=None, confidence=0.8,
     # 的单点），在此直接执行容量约束，洪水保护不再依赖调用方自律。
     # 注意 _cap_enforce 只改内存不落盘，需在此重写。
     if memory.get("workspace_promoted"):
-        active_after = [m for m in memories if m.get("status") == "active"]
+        active_after = [m for m in memories if policy.is_effective(m, today)]
         demoted = _cap_enforce(active_after, DEFAULT_CAP, effective_ws)
         if demoted:
             # 新记忆自身也可能被降级（salience 排不进 top-cap），落盘前同步标志
@@ -445,7 +413,7 @@ def get_memory(mem_id, workspace=None):
     memories = read_memories(workspace)
     for m in memories:
         if m["id"] == mem_id:
-            return m
+            return policy.public_record(m)
     return None
 
 
@@ -456,13 +424,13 @@ def list_memories(mem_type=None, entity=None, status="active", limit=50,
     sort: 'time' (newest first), 'confidence' (highest first), 'access' (most accessed first)
     """
     memories = read_memories(workspace)
-    filtered = memories
+    filtered = list(policy.visible(memories)) if status == "active" else memories
 
     if mem_type:
         filtered = [m for m in filtered if m.get("type") == mem_type]
     if entity:
         filtered = [m for m in filtered if m.get("entity", "").lower() == entity.lower()]
-    if status:
+    if status and status != "active":
         filtered = [m for m in filtered if m.get("status", "active") == status]
 
     # Sort
@@ -473,10 +441,33 @@ def list_memories(mem_type=None, entity=None, status="active", limit=50,
     elif sort == "access":
         filtered.sort(key=lambda m: m.get("access_count", 0), reverse=True)
 
-    return filtered[:limit]
+    return [policy.public_record(m) for m in filtered[:limit]]
 
 
-@_write_locked
+@write_locked
+def cancel_replacement(mem_id, workspace=None, persona=False):
+    """Withdraw a pending leaf version without deleting its audit trail."""
+    rows = read_persona_memories(strict=True) if persona else read_memories(workspace, strict=True)
+    by_id = {row["id"]: row for row in rows}
+    plan = by_id.get(mem_id)
+    previous = by_id.get(plan.get("replaces")) if plan else None
+    if (not previous or previous.get("replaced_by") != mem_id or
+            plan.get("status") != "active" or plan.get("replaced_by") or
+            (policy.day(plan.get("valid_from")) or "") <= policy.today() or
+            previous.get("status") not in ("active", "superseded")):
+        raise policy.MemoryPolicyError("Choose the last pending replacement in this store")
+    previous.update(status="active", replaced_by=None)
+    previous.pop("superseded_on", None)
+    plan.update(status="archived", cancelled_at=get_timestamp(), workspace_promoted=False,
+                cancelled_replacement_of=previous["id"], replaces=None)
+    if persona:
+        write_persona_memories(rows)
+    else:
+        write_memories(rows, workspace)
+    return {"cancelled": mem_id, "previous": previous["id"]}
+
+
+@write_locked
 def update_memory(mem_id, content=None, confidence=None, status=None,
                   attributes=None, workspace=None,
                   valid_from=None, valid_until=None):
@@ -489,7 +480,17 @@ def update_memory(mem_id, content=None, confidence=None, status=None,
     updated = None
     for m in memories:
         if m["id"] == mem_id:
+            if status is not None and status != m.get("status") and (
+                    m.get("replaced_by") or m.get("replaces") or m.get("cancelled_at")):
+                raise policy.MemoryPolicyError("Use cancel-replacement or add a new version")
+            if valid_from is not None or valid_until is not None:
+                if m.get("replaces") or m.get("replaced_by"):
+                    raise policy.MemoryPolicyError("Linked dates are fixed. Add a new version instead")
+                policy.check_window(valid_from if valid_from is not None else m.get("valid_from"),
+                                    valid_until if valid_until is not None else m.get("valid_until"))
             if content is not None:
+                if content != m.get("content"):
+                    policy.invalidate_attribution(m)
                 m["content"] = content
                 # Recalculate both hashes (v3.8.7: 补 ternary_hash 更新 + simhash_bits 一致性)
                 full_text = f"{m.get('entity', '')} {content}"
@@ -514,19 +515,26 @@ def update_memory(mem_id, content=None, confidence=None, status=None,
 
     if updated:
         write_memories(memories, workspace)
-    return updated
+    return policy.public_record(updated) if updated else None
 
 
-@_write_locked
+@write_locked
 def delete_memory(mem_id, workspace=None):
     """Delete a memory by ID. Returns True if deleted."""
     memories = read_memories(workspace, strict=True)
     original_len = len(memories)
     memories = [m for m in memories if m["id"] != mem_id]
     if len(memories) < original_len:
-        write_memories(memories, workspace)
-        # Also clean up graph references
-        graph = read_graph(workspace)
+        # Deleting a pending plan must not leave the old version with a future cutoff.
+        for row in memories:
+            if row.get("replaced_by") == mem_id:
+                row["replaced_by"] = None
+                if (policy.day(row.get("superseded_on")) or "") > policy.today():
+                    row.pop("superseded_on")
+            if row.get("replaces") == mem_id:
+                row["replaces"] = None
+        # Validate both stores before persisting the deletion.
+        graph = read_graph(workspace, strict=True)
         changed = False
         for node_id, node in graph.get("nodes", {}).items():
             if mem_id in node.get("related_memories", []):
@@ -536,13 +544,14 @@ def delete_memory(mem_id, workspace=None):
             if edge.get("source_memory") == mem_id:
                 edge["source_memory"] = None
                 changed = True
+        write_memories(memories, workspace)
         if changed:
             write_graph(graph, workspace)
         return True
     return False
 
 
-@_write_locked
+@write_locked
 def merge_memories(id1, id2, workspace=None):
     """
     Merge two memories. The higher-confidence memory absorbs the lower one.
@@ -557,6 +566,8 @@ def merge_memories(id1, id2, workspace=None):
         print(f"  ⚠ merge_memories: one or both IDs not found (id1={id1}, id2={id2})")
         return None
 
+    if any(m.get("replaces") or m.get("replaced_by") for m in (m1, m2)):
+        raise policy.MemoryPolicyError("Cannot merge linked memory versions")
     # Determine which absorbs which
     if m1["confidence"] >= m2["confidence"]:
         keeper, deprecated = m1, m2
@@ -565,6 +576,7 @@ def merge_memories(id1, id2, workspace=None):
 
     # Merge content (append if different)
     if deprecated["content"] not in keeper["content"]:
+        policy.invalidate_attribution(keeper)
         keeper["content"] = keeper["content"] + " [merged: " + deprecated["content"] + "]"
 
     # Boost confidence slightly (corroboration)
@@ -598,51 +610,18 @@ def merge_memories(id1, id2, workspace=None):
                {}, {"merged_from": deprecated["id"]},
                reversible=False, workspace=workspace)
 
-    return keeper
+    return policy.public_record(keeper)
 
 
 def search(query, limit=10, workspace=None, update_access_stats=False,
-           include_expired=False):
-    """
-    Search memories using hybrid retrieval.
-    v2.1.0: time-aware filtering — expired memories get slight score penalty.
-    R4 修复 (2026-07-10): update_access_stats 参数化写副作用，调用方可禁用。
-    v3.9.5 P2-11: 默认关 access 回写（读路径不带写副作用），调用方显式 opt-in。
-    R5 修复 (2026-07-10): 过期判断加日期格式校验，非 YYYY-MM-DD 不误判。
-
-    v3.16.1 (SB-06)：默认在**排序前过滤**失效记录，而不是只降权。
-      原版对过期记录 ×0.85、对未来记录（valid_from > 今天）完全不处理，
-      实测 2020 年过期的结论仍能排第一、2099 年才生效的记录也排第一。
-      现在默认排除「已过期」与「尚未生效」两条，include_expired=True 时
-      保留历史模式（仍走 ×0.85 降权，用于查历史）。
-    Returns list of results with scores.
-    """
-    from datetime import datetime, timezone as tz
-    memories = read_memories(workspace)
-    now = datetime.now().strftime("%Y-%m-%d")  # v3.8.7: 本地时间
-
-    def _is_date(s):
-        # R5: 格式校验——非 YYYY-MM-DD 不参与时效判断
-        try:
-            datetime.strptime(str(s)[:10], "%Y-%m-%d")
-            return True
-        except (ValueError, TypeError):
-            return False
-
-    def _in_window(m):
+           include_expired=False, *, as_of=None, retrieval='bm25', strict_retrieval=False):
+    """Rank records effective on a local date. Historical reads never bump access."""
+    if as_of is not None:
+        policy.check_date(as_of)
         if include_expired:
-            return True
-        valid_until = m.get("valid_until")
-        if valid_until and _is_date(valid_until) and valid_until[:10] < now:
-            return False  # 已过期
-        valid_from = m.get("valid_from")
-        if valid_from and _is_date(valid_from) and valid_from[:10] > now:
-            return False  # 尚未生效
-        return True
-
-    # Only search active memories（v3.16.1：叠加时效窗口过滤）
-    active = [m for m in memories
-              if m.get("status") == "active" and _in_window(m)]
+            raise policy.MemoryPolicyError("Choose as_of or include_expired, not both")
+    now = as_of or policy.today()
+    active = list(policy.visible(read_memories(workspace), as_of, include_expired))
     config = load_config()
     threshold = config.get("similarity_threshold", 0.15) * 0.3  # Lower threshold for search
 
@@ -663,24 +642,27 @@ def search(query, limit=10, workspace=None, update_access_stats=False,
     # 修法：两层合并成**一次**检索 → 单次归一化 → 共享同一个最高分。×1.1 的
     # 语义随之恢复为「相关的身份记忆优先」，而不再是「身份记忆无条件优先」。
     persona_memories = read_persona_memories() or []
-    persona_active = [m for m in persona_memories
-                      if m.get("status") == "active" and _in_window(m)]
+    persona_active = list(policy.visible(persona_memories, as_of, include_expired))
     persona_ids = {m["id"] for m in persona_active}
     # workspace 本身可能就是 persona 层，去重后再合并，避免同一条被计两次
     pool = [m for m in active if m["id"] not in persona_ids] + persona_active
 
-    results = search_memories(query, pool, limit=limit, similarity_threshold=threshold,
+    depth = limit if retrieval == "bm25" else max(limit, 20)
+    results = search_memories(query, pool, limit=depth, similarity_threshold=threshold,
                               workspace=workspace)
+    if retrieval != "bm25":
+        from sb_hybrid import retrieve
+        results = retrieve(query, pool, results, retrieval, limit, strict_retrieval)
 
     # v2.1.0: time-aware score penalty for expired facts
     # v3.16.1：默认已在上游过滤；include_expired=True 时仍走 ×0.85 降权（历史模式）
     scored_results = []
     for mem, score, match_type in results:
-        valid_until = mem.get("valid_until")
-        if valid_until and _is_date(valid_until) and valid_until[:10] < now:
+        valid_until = policy.day(mem.get("valid_until"))
+        if valid_until and valid_until < now:
             # Expired — slight penalty, don't completely hide
             score = score * 0.85
-        scored_results.append((mem, score, match_type))
+        scored_results.append((policy.public_record(mem), score, match_type))
     scored_results.sort(key=lambda x: x[1], reverse=True)
 
     # v1.0.0: 遗忘感知降权（软切，软指标报告项）
@@ -700,6 +682,10 @@ def search(query, limit=10, workspace=None, update_access_stats=False,
             #  - persona：×1.1 常驻身份层优先，clamp 在 1.0 以内（保持对外
             #    承诺的 0~1 量纲，get_context 的 min_score 过滤依赖它）
             def _layer_weight(mem, score, match_type):
+                if match_type in ("hybrid", "dense", "rerank"):
+                    # Cosines are not BM25-relative scores. Preserve their ordering.
+                    prefix = "persona_" if mem["id"] in persona_ids else ""
+                    return mem, score, prefix + match_type
                 if mem["id"] in persona_ids:
                     return (mem, min(1.0, score * PERSONA_BOOST),
                             f"persona_{match_type}")
@@ -716,7 +702,7 @@ def search(query, limit=10, workspace=None, update_access_stats=False,
     # 原版在检索开始时读到的旧数组上改计数、结束时整数组写回，检索期间其他
     # 进程新增的记忆会被这次写回抹掉（实测复现：seed 保留、并发新增丢失）。
     # 读路径仍不加排他锁——只把「回写」这一个小事务锁住，检索并发性不变。
-    if update_access_stats and scored_results:
+    if update_access_stats and scored_results and as_of is None:
         result_ids = {r[0]["id"] for r in scored_results}
         try:
             bump_access_stats(result_ids, workspace)
@@ -730,7 +716,8 @@ def search(query, limit=10, workspace=None, update_access_stats=False,
     return scored_results[:limit]
 
 
-def get_context(query, limit=5, workspace=None, min_score=None, workspace_only=False):
+def get_context(query, limit=5, workspace=None, min_score=None, workspace_only=False, *, as_of=None,
+                retrieval='bm25', strict_retrieval=False, scene=None, item=None, aspect=None):
     """
     Get relevant context for a query.
     v2.1.0: supports min_score for dynamic threshold override;
@@ -740,9 +727,24 @@ def get_context(query, limit=5, workspace=None, min_score=None, workspace_only=F
     Returns a compressed summary suitable for injection into conversation context.
     Uses Token optimization: structured format instead of full memory dumps.
     """
-    results = search(query, limit=max(limit * 2, 20), workspace=workspace)  # Fetch more for filtering
+    if as_of is not None and workspace_only:
+        raise policy.MemoryPolicyError("Historical promotion state is not recorded")
+    extra = {}
+    if scene is None and (item is not None or aspect is not None):
+        raise policy.MemoryPolicyError("An item or aspect requires a feedback scene")
+    if scene is not None:
+        if workspace_only:
+            raise policy.MemoryPolicyError("Feedback is separate from promoted memories")
+        from sb_feedback import guidance
+        view = guidance(scene, item=item, aspect=aspect, workspace=workspace, as_of=as_of)
+        # Never inject a rejected alternative, expired advice or a disputed quote.
+        extra["feedback"] = [dict(aspect=d["aspect"], status=d["status"], prefer=d["prefer"],
+                                  refs=[src["ref"] for src in d["sources"] + d["links"]])
+                             for d in view["decisions"]]
+    results = search(query, limit=max(limit * 2, 20), workspace=workspace, as_of=as_of,
+                     retrieval=retrieval, strict_retrieval=strict_retrieval)
     if not results:
-        return {"memories": [], "summary": "No relevant memories found."}
+        return {"memories": [], "summary": "No relevant memories found.", **extra}
 
     context_memories = []
     for mem, score, match_type in results:
@@ -771,11 +773,26 @@ def get_context(query, limit=5, workspace=None, min_score=None, workspace_only=F
             entry["replaces"] = mem["replaces"]
         # v3.6.0: surface workspace promotion so --workspace-only results
         # are transparent and verifiable by the caller
-        entry["workspace_promoted"] = mem.get("workspace_promoted", False)
+        entry["workspace_promoted"] = None if as_of else mem.get("workspace_promoted", False)
         # v3.7: provenance label — 诚实标注可信度来源（避免把幽灵当事实）
         provenance = mem.get("provenance", "unknown")
+        entry["source_session"] = mem.get("source_session", "unknown")
+        entry["provenance_source"] = mem.get("provenance_source", "unknown")
+        entry["confirmed_by_user"] = mem.get("confirmed_by_user", False)
+        entry["evidence_ref"] = mem.get("evidence_ref")
+        if mem.get("superseded_on"):
+            entry["superseded_on"] = mem["superseded_on"]
         entry["provenance"] = provenance
         entry["provenance_label"] = PROVENANCE_LABELS.get(provenance, "❓未标注")
+        if mem.get("legacy_provenance") == "verified":
+            entry["provenance_label"] = "旧版来源待核对"
+        if retrieval != "bm25":
+            from sb_hybrid import evidence_flags
+            actual = match_type.removeprefix("persona_")
+            entry["retrieval"] = actual if actual == retrieval else "bm25"
+            entry["review_flags"] = (evidence_flags(query, mem["content"], score,
+                                                     entry["confirmed_by_user"])
+                                     if actual == retrieval else ["bm25_fallback"])
         context_memories.append(entry)
         if len(context_memories) >= limit:
             break
@@ -783,14 +800,13 @@ def get_context(query, limit=5, workspace=None, min_score=None, workspace_only=F
     # Generate structured summary
     entities = list(set(m["entity"] for m in context_memories))
     types = list(set(m["type"] for m in context_memories))
-    expired = [m for m in context_memories if m.get("valid_until") and m["valid_until"] < __import__("datetime").datetime.now().strftime("%Y-%m-%d")]
-
     summary_parts = [f"Found {len(context_memories)} relevant memories"]
-    if expired:
-        summary_parts.append(f"({len(expired)} may be expired)")
+    if as_of:
+        summary_parts.append(f"(effective on {as_of})")
     summary_parts.append(f"(entities: {', '.join(entities[:5])}; types: {', '.join(types)})")
 
     return {
+        **extra,
         "memories": context_memories,
         "summary": " ".join(summary_parts),
         "token_optimized": True,
@@ -957,6 +973,7 @@ def auto_store(text, source_session=None, workspace=None):
             entity=_guess_entity(point["sentence"]),
             confidence=stored_confidence,
             source=source_session or "auto_store",
+            origin="auto_ingest",
             attributes={
                 "content_category": classification["category"],
                 "perception_decision": perception["decision"],
@@ -1065,7 +1082,7 @@ def anti_pollution_check(content, mem_type=None, confidence=0.0, workspace=None)
     try:
         content_sh = simhash(content)
         memories = read_memories(workspace)
-        active = [m for m in memories if m.get("status") == "active"]
+        active = list(policy.visible(memories))
         best_match = None
         best_sim = 0.0
         for m in active:
@@ -1099,7 +1116,7 @@ def simhash_similarity(h1, h2):
     return 1.0 - (distance / 64.0)
 
 
-@_write_locked
+@write_locked
 def increment_memory_counter(mem_id, workspace=None):
     """
     Increment access/repetition counter on an existing memory.
@@ -1249,7 +1266,7 @@ def fuzzy_correct_query(query, workspace=None):
 # v3.0.0: Expression Learning (学习用户表达习惯)
 # ===================================================================
 
-@_write_locked
+@write_locked
 def learn_expression(user_input, standard_form=None, workspace=None):
     """
     Learn a user's expression pattern.

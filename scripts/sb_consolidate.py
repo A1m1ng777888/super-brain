@@ -56,6 +56,7 @@ from datetime import datetime, timezone
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTS)
 
+from sb_policy import invalidate_attribution, visible
 from sb_core import (                                   # noqa: E402
     read_memories, write_memories, read_meta, read_json, write_json,
     get_workspace_dir, get_timestamp, workspace_lock, load_config,
@@ -352,7 +353,7 @@ def gen_supersede(active):
 def generate_proposals(workspace=None, actions="a,b,c,d"):
     """读库 → 四档提案。只读，不写 memories.json。"""
     memories = read_memories(workspace)
-    active = [m for m in memories if m.get("status") == "active"]
+    active = [m for m in visible(memories) if not m.get("replaced_by") and not m.get("replaces")]
     vocab = _entity_vocab(active)
     want = {a.strip().lower() for a in actions.split(",") if a.strip()}
 
@@ -407,8 +408,9 @@ def apply_proposals(workspace=None, proposal_path=None, actions="a,b,c"):
     applied, skipped = [], []
 
     with workspace_lock(workspace):
-        memories = read_memories(workspace)
-        by_id = {m["id"]: m for m in memories}
+        memories = read_memories(workspace, strict=True)
+        by_id = {m["id"]: m for m in visible(memories)
+                 if not m.get("replaced_by") and not m.get("replaces")}
         src = os.path.join(ws_dir, "memories.json")
         bak = f"{src}.bak_{stamp}_consolidate"
 
@@ -448,6 +450,7 @@ def apply_proposals(workspace=None, proposal_path=None, actions="a,b,c"):
             before = {"status": "active", "content_len": len(deprecated.get("content", ""))}
             # merge_memories 语义（v3.8.7）：内容拼接不丢信息 + 置信度增信
             if deprecated["content"] not in keeper["content"]:
+                invalidate_attribution(keeper)
                 keeper["content"] = keeper["content"] + " [merged: " + deprecated["content"] + "]"
             keeper["confidence"] = min(1.0, float(keeper.get("confidence", 0.8)) + 0.05)
             keeper["related_nodes"] = list(set(
@@ -475,6 +478,7 @@ def apply_proposals(workspace=None, proposal_path=None, actions="a,b,c"):
                 skipped.append((p["id"], "prefix assert fail")); continue
             before = {"content_len": p["old_len"],
                       "note": "原文完整存于备份 " + os.path.basename(bak)}
+            invalidate_attribution(m)
             m["content"] = p["new_content"]
             m["updated_at"] = now
             attrs = m.get("attributes") or {}
@@ -507,8 +511,11 @@ def apply_proposals(workspace=None, proposal_path=None, actions="a,b,c"):
                 skipped.append((p["id"], "prefix assert fail")); continue
             if m.get("valid_until") or m.get("replaced_by"):
                 skipped.append((p["id"], "already superseded")); continue
+            if p["new_id"] not in by_id or by_id[p["new_id"]].get("status") != "active":
+                skipped.append((p["id"], "missing or inactive successor")); continue
             before = {"valid_until": None, "status": "active", "replaced_by": None}
             m["valid_until"] = p["valid_until"]
+            m["superseded_on"] = p["valid_until"]
             m["status"] = "superseded"
             m["replaced_by"] = p["new_id"]
             m["updated_at"] = now

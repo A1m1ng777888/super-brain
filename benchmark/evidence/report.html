@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>记忆证据核对 · Super Brain 3.20</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f2;color:#172f30;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1060px,93%);margin:34px auto}header{display:flex;align-items:center;justify-content:space-between;color:#326c60;font-size:13px;letter-spacing:.08em}
+h1,h2,h3,p{margin:0 0 10px}h1{margin:16px 0 4px;font-size:clamp(25px,4vw,36px)}h2{font-size:22px}h3{font-size:15px;color:#4c6362}
+section,article{padding:20px;background:white;border:1px solid #dbe2dc;border-radius:12px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.grid article{margin:10px 0}b{font-size:26px;font-weight:650;font-variant-numeric:tabular-nums}
+small,.hint{color:#546765;font-size:14px}strong{color:#155f52}strong.conflict{color:#993d23}strong.insufficient{color:#685429}
+nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:20px 0 12px}
+button,select{font:inherit;border:1px solid #b8c9c1;padding:7px 10px;border-radius:7px;max-width:100%;background:white;color:inherit;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#195b51;color:white}#count{margin-left:auto}
+blockquote{margin:8px 0;padding:10px 14px;background:#edf5f1;border-left:3px solid #549b8a;overflow-wrap:anywhere}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.duo>div{background:#f5f6f2;padding:16px;border-radius:8px;overflow-wrap:anywhere}
+#detail{min-height:300px}#detail small{display:block;overflow-wrap:anywhere}
+@media(max-width:700px){.grid,.duo{grid-template-columns:1fr;gap:7px}.grid article{margin:0;padding:12px 16px}.grid b{font-size:22px}section{padding:14px}#count{margin-left:0}header{letter-spacing:0}}
+</style>
+<main>
+<header><span>SUPER BRAIN　/　3.20</span><span>离线合成评测</span></header>
+<h1>这条记忆足够回答吗？</h1>
+<p class="hint">同一条问题，分别用原问句和人工标注的对象、属性核对。下方统计随所选题组切换。</p>
+<nav><button id="main">单属性题 · 192</button><button id="legacy">旧口语题 · 48</button></nav>
+<div class="grid" id="metrics"></div>
+<p id="note" class="hint"></p>
+<nav>
+<select id="filter" aria-label="筛选预期结果"><option value="">所有预期结果</option><option value="supported">有答案</option><option value="insufficient">证据不足</option><option value="conflict">证据冲突</option></select>
+<select id="state" aria-label="筛选判断结果"><option value="">全部判断</option><option value="miss">原问句判断有误</option><option value="rescued">给定属性后成功</option></select>
+<small id="count"></small><button id="prev">上一题</button><button id="next">下一题</button>
+</nav>
+<select id="pick" aria-label="选择具体问题"></select>
+<section id="detail" aria-live="polite"></section>
+<p class="hint">每个单属性主题重复测试 12 种情形。证据不足和冲突都不给出单一答案。候选只表示检索返回了相关记录。所有人物和记录均为虚构。</p>
+</main>
+<script>
+const data=__RESULTS__;
+const $=id=>document.getElementById(id);
+const label={supported:'有答案',insufficient:'证据不足',conflict:'证据冲突'};
+const why={unparsed_question:'无法拆出对象和属性',no_confirmed_value:'没有可用的已确认取值',ambiguous_statement:'原文无法按单属性规则解读',multiple_values:'同一属性有多个不同取值',confirmed_literal:'已确认的记录给出一致取值'};
+const scenario={only_related:'只记录了相关信息',explicit:'明确陈述',inferred_only:'只有推断',other_project:'答案只在其他项目',expired:'记录已过期',ambiguous:'陈述含糊',concurrent:'同项目同时有效',persona_disagrees:'项目与个人层冲突',repeat:'重复确认',before_change:'更正生效前',on_change:'更正生效当日',inference_disagrees:'推断与确认不一致'};
+const add=(parent,tag,text,cls='')=>{const el=document.createElement(tag);el.textContent=text;el.className=cls;parent.append(el);return el};
+let rows=[],filtered=[],pos=0;
+function dataset(old){
+ $('main').setAttribute('aria-pressed',!old);$('legacy').setAttribute('aria-pressed',old);
+ rows=old?data.legacy.map(r=>({question:r.question,expected:r.answerable?'supported':'insufficient',records:{'原始记录':r.text},raw:r})):data.rows;
+ $('metrics').replaceChildren();
+ for(const [key,title] of [['supported','正确给出答案'],['conflict','正确发现冲突'],['insufficient','证据不足时未作答']]){
+  const group=rows.filter(r=>r.expected===key);
+  const metric=m=>group.filter(r=>r[m].status===key).length+' / '+group.length;
+  const card=add($('metrics'),'article',''); add(card,'h3',title);
+  add(card,'b',group.length?metric('raw'):'未设置此类题');
+  if(!old)add(card,'div','给定对象和属性后　'+metric('slots'),'hint');
+ }
+ $('note').textContent=old?'旧题保留了原有口语问法和“案例编号”标签，只测试原问句。无法识别问句也会拒答。':'大号数字为直接输入问句的结果。给定对象和属性的成绩使用人工标注，不能代表自动识别效果。';
+ $('filter').value='';$('state').value='';$('state').lastElementChild.disabled=old;filter();
+}
+function filter(){
+ const f=$('filter').value,s=$('state').value;
+ filtered=rows.filter(r=>(!f||r.expected===f)&&(!s||(r.raw.status!==r.expected&&(s==='miss'||r.slots?.status===r.expected))));
+ $('pick').replaceChildren();filtered.forEach((r,i)=>$('pick').add(new Option((i+1)+' · '+(scenario[r.scenario]||'自由问句')+' · '+r.question,i)));
+ show(0);
+}
+function show(i){
+ const box=$('detail');box.replaceChildren();const n=filtered.length;
+ $('count').textContent=n?((i+n)%n+1)+' / '+n:'0 / 0';
+ for(const id of ['prev','next','pick'])$(id).disabled=!n;
+ if(!n){add(box,'p','没有符合这些条件的问题。');return}
+ pos=(i+n)%n;$('pick').selectedIndex=pos;const r=filtered[pos];
+ add(box,'small',r.date?[scenario[r.scenario],r.date,r.split==='dev'?'开发组':'预留组'].join('　·　'):'v3.19 口语对照');
+ add(box,'h2',r.question);add(box,'p','预期为'+label[r.expected]+(r.entity?'　｜　'+r.entity+' · '+r.field:''));
+ add(box,'h3','本题设置的原始记录（包含可能不适用的记录）');
+ for(const [ref,text] of Object.entries(r.records)){
+  const quote=add(box,'blockquote',text);
+  add(quote,'small',ref+(r.dense_candidate===ref?'　·　向量首位候选':''));
+ }
+ if(r.dense_candidate&&!Object.hasOwn(r.records,r.dense_candidate))add(box,'small','向量检索首条来自另一道题。');
+ const duo=add(box,'div','','duo');
+ for(const [k,title] of [['raw','直接提问'],['slots','给定对象和属性']]){
+  const a=r[k];if(!a)continue;const col=add(duo,'div','');
+  add(col,'h3',title);add(col,'strong',label[a.status]+(a.answer?' · '+a.answer:''),a.status);
+  add(col,'div',why[a.reason]);for(const e of a.evidence||[])add(col,'small',(e.layer==='persona'?'个人层':'项目层')+' · '+e.evidence_ref+' · '+e.value);
+ }
+}
+$('main').onclick=()=>dataset(false);$('legacy').onclick=()=>dataset(true);
+$('filter').onchange=$('state').onchange=filter;$('pick').onchange=()=>show(Number($('pick').value));
+$('prev').onclick=()=>show(pos-1);$('next').onclick=()=>show(pos+1);dataset(false);
+</script></html>

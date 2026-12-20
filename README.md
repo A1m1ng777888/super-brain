@@ -67,6 +67,13 @@ python scripts/superbrain.py version      # 确认版本与数据目录
 | **自检与修复** | 内置 12 项自检，发现问题可 surgical 修补 |
 | **漂移四态体检** | `SB drift` 只读检测记忆与磁盘/图谱的漂移：过期、孤儿、应有未有、未基线化 |
 | **Obsidian 双向同步** | 记忆可落地到本地知识库 |
+| **来源与确认（v3.22）** | 只有显式用户确认才标「用户已确认」；编辑/合并正文即失效确认；旧记录查询时降为待核对，落盘数据不改 |
+| **有效期与版本调度（v3.22）** | 未来替代在指定生效日才切换，可撤销；`--as-of` 历史回看；截止日含当天 |
+| **显式反馈（v3.22）** | `memory feedback` 记录写法纠正，单稿/场景范围分离，未确认只预览 |
+| **核对与召回（v3.22）** | `memory evidence` 单字段抽取式核对；`memory recall` 别名解析 + 可选原文引文 |
+| **可选语义检索（v3.22）** | `--retrieval dense/hybrid/rerank` 离线 BGE，默认 BM25 不变 |
+
+> 默认路径仍是纯 Python 标准库、零外部依赖。可选语义检索通道需另装 `onnxruntime` / `tokenizers` / `numpy`（见 `benchmark/hybrid/requirements.txt`），模型离线加载并做 SHA-256 校验。
 
 ## 数据目录
 

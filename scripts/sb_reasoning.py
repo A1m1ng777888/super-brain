@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sb_core import write_locked
 from sb_core import read_memories, read_graph, read_meta, update_meta, \
     WARMUP_MEMORY_THRESHOLD, WARMUP_SESSION_THRESHOLD  # v3.9.5 P2-9: 共享 warmup 常量
 from sb_search import tokenize, tf_idf_cosine_similarity, keyword_match_score
@@ -544,6 +545,7 @@ def get_reasoning_stats(workspace=None):
     }
 
 
+@write_locked
 def capture_reasoning_chain(text, source_id=None, workspace=None):
     """
     v3.6.0: Persist a text's reasoning chain as `reasoning_intermediate` memories
@@ -564,7 +566,7 @@ def capture_reasoning_chain(text, source_id=None, workspace=None):
     if not points:
         return {"chain_id": None, "stored": 0, "reason": "no key points extracted"}
 
-    from sb_core import generate_id, read_memories, write_memories
+    from sb_core import CorruptStoreError, generate_id, read_memories, write_memories
     from sb_memory import add_memory
 
     chain_id = generate_id("chain")
@@ -588,13 +590,15 @@ def capture_reasoning_chain(text, source_id=None, workspace=None):
                 workspace=workspace,
             )
             mems.append(m)
+        except CorruptStoreError:
+            raise
         except Exception:
             continue
 
     # Link chain nodes bidirectionally via related_nodes (entanglement signal
     # feeds salience; the chain is navigable as a unit for chain-ignition).
     if len(mems) > 1:
-        all_mem = read_memories(workspace)
+        all_mem = read_memories(workspace, strict=True)
         by_id = {m["id"]: m for m in all_mem}
         for i, m in enumerate(mems):
             nbrs = []

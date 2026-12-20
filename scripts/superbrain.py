@@ -72,6 +72,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # 但此前只 `from sb_core import ...` 未 `import sb_core` 模块名 → NameError
 import sb_core
 
+from sb_policy import MemoryPolicyError, ORIGINS
 from sb_core import (
     load_config, save_config, ensure_workspace, list_workspaces,
     switch_workspace, print_json, print_table, get_timestamp,
@@ -80,7 +81,7 @@ from sb_core import (
     CorruptStoreError
 )
 from sb_memory import (
-    add_memory, get_memory, list_memories, update_memory, delete_memory,
+    add_memory, get_memory, list_memories, update_memory, delete_memory, cancel_replacement,
     merge_memories, search, get_context, get_stats as get_mem_stats,
     MEMORY_TYPES, auto_store, fuzzy_correct_query, learn_expression,
     get_expression_profile, search_with_correction
@@ -228,6 +229,9 @@ def cmd_memory_add(args):
         entity=args.entity,
         confidence=args.confidence,
         source=args.source,
+        origin=args.origin,
+        confirmed_by_user=args.confirmed_by_user,
+        evidence_ref=args.evidence_ref,
         attributes=attrs if attrs else None,
         tags=args.tags.split(",") if args.tags else None,
         valid_from=args.valid_from,      # v2.1.0
@@ -279,7 +283,8 @@ def cmd_memory_search(args):
     # 时点止损）。此处恢复 CLI+MCP 两条用户路径的计数；评测器走进程内
     # sb_memory.search() 默认 False，统计不被污染。
     results = search(args.query, limit=args.limit, update_access_stats=True,
-                     include_expired=getattr(args, "include_expired", False))
+                     include_expired=args.include_expired, as_of=args.as_of,
+                     retrieval=args.retrieval)
     if not results:
         print("No matching memories found.")
         return
@@ -288,12 +293,18 @@ def cmd_memory_search(args):
     # 2026-11-28 量纲声明：sb_search.search_memories 返回的 score 是「本次检索内的
     # 相对分」——归一化方式为 r / 本次最高分（sb_search.py:843），因此最高者恒为 1.0，
     # 与查询质量无关。不加这行时调用方（含模型）会把 1.000 误读为绝对完美匹配。
-    print("  (Score 为本次检索内的相对分，最高者恒为 1.0，不可跨查询比较)")
+    print("  (Score 仅用于本次候选排序，不能作为事实置信度)")
     for mem, score, match_type in results:
         print(f"\n  [{match_type}] Score: {score:.3f} | ID: {mem['id']}")
         print(f"  Type: {mem['type']} | Entity: {mem['entity']} | Confidence: {mem['confidence']}")
         print(f"  Content: {mem['content']}")
+        print(f"  Origin: {mem.get('provenance_source', 'unknown')} | "
+              f"User confirmed: {mem.get('confirmed_by_user', False)}")
         print(f"  Source: {mem.get('source_session', 'unknown')} | Timestamp: {mem.get('timestamp', 'N/A')}")
+
+
+def cmd_cancel_replacement(args):
+    print_json(cancel_replacement(args.id, persona=args.persona))
 
 
 def cmd_memory_update(args):
@@ -342,6 +353,29 @@ def cmd_memory_merge(args):
         sys.exit(1)
 
 
+def cmd_memory_feedback(args):
+    import sb_feedback
+    params = vars(args).copy()
+    method = params.pop("feedback_action")
+    from inspect import signature
+    handler = getattr(sb_feedback, method)
+    print_json(handler(**{key:params[key] for key in signature(handler).parameters}))
+
+
+def cmd_memory_recall(args):
+    """Look up one confirmed entity or return a bounded quote."""
+    from sb_recall import recall
+    print_json(recall(args.query, workspace=args.workspace, as_of=args.as_of,
+                      semantic=args.semantic))
+
+
+def cmd_memory_evidence(args):
+    """Check one field without injecting loosely related memories."""
+    from sb_evidence import check_evidence
+    print_json(check_evidence(args.query, entity=args.entity, field=args.field,
+                              workspace=args.workspace, as_of=args.as_of))
+
+
 def cmd_memory_context(args):
     """Get context for injection. v2.1.0: supports --min-score.
     v3.6.0: --workspace-only restricts to the global workspace (promoted
@@ -349,7 +383,8 @@ def cmd_memory_context(args):
     ctx = get_context(
         args.query, limit=args.limit, min_score=args.min_score,
         workspace=args.workspace,
-        workspace_only=getattr(args, "workspace_only", False)
+        workspace_only=getattr(args, "workspace_only", False), as_of=args.as_of,
+        retrieval=args.retrieval, scene=args.scene, item=args.item, aspect=args.aspect
     )
     print_json(ctx)
 
@@ -474,15 +509,17 @@ def cmd_forgetting_scan(args):
 
 def cmd_forgetting_apply(args):
     """v1.0.0: 执行遗忘治理——dormant 项目记忆批量 demote（幂等，软切）。"""
-    from sb_core import read_memories, write_memories
-    memories = read_memories(args.workspace)
-    if not memories:
-        print_json({"changed": 0, "stats": {}, "message": "no memories"})
-        return
-    result = apply_forgetting(memories)
-    changed = result["changed"]
-    if changed > 0:
-        write_memories(result["memories"], args.workspace)
+    from sb_core import read_memories, resolve_workspace, workspace_lock, write_memories
+    workspace = args.workspace or resolve_workspace()
+    with workspace_lock(workspace):
+        memories = read_memories(workspace, strict=True)
+        if not memories:
+            print_json({"changed": 0, "stats": {}, "message": "no memories"})
+            return
+        result = apply_forgetting(memories)
+        changed = result["changed"]
+        if changed > 0:
+            write_memories(result["memories"], workspace)
     print_json({
         "changed": changed,
         "dormant_projects": {
@@ -847,7 +884,7 @@ def cmd_version(args):
     config = load_config()
     print(f"SuperBrain version {sb_core.VERSION}")
     print(f"Release date: {sb_core.RELEASE_DATE}")
-    print(f"Features: memory (v3.1 anti-pollution), search (v3.12 BM25 single-path, "
+    print(f"Features: memory (v3.1 anti-pollution), search (BM25 + optional local BGE, "
           f"CJK bigram+trigram), graph (v3.12 auto-build), gating (v3.12 scale-free "
           f"relative threshold), forgetting (v3.11 governance engine), "
           f"consolidation (v3.12 zero-LLM background), workbench (v3.12 local UI), "
@@ -1443,6 +1480,11 @@ def build_parser():
     sp.add_argument("--entity", help="Primary entity name")
     sp.add_argument("--confidence", type=float, default=0.8, help="Confidence score (0-1)")
     sp.add_argument("--source", help="Source session identifier")
+    sp.add_argument("--origin", choices=ORIGINS, default="unknown",
+                    help="Origin of the claim, independent of the writing client")
+    sp.add_argument("--confirmed-by-user", action="store_true",
+                    help="Record explicit confirmation, requires --evidence-ref")
+    sp.add_argument("--evidence-ref", help="Reference to evidence, e.g. a message ID")
     sp.add_argument("--category", help="Category attribute")
     sp.add_argument("--scope", help="Scope attribute (global/project/workspace)")
     sp.add_argument("--tags", help="Comma-separated tags")
@@ -1457,6 +1499,11 @@ def build_parser():
     sp.add_argument("--force", action="store_true",
                     help="[已废弃 v3.13.0] 保留仅为向后兼容，现为无操作；硬步骤门控已移除")
     sp.set_defaults(func=cmd_memory_add)
+
+    sp = mem_sub.add_parser("cancel-replacement", help="Withdraw a future replacement")
+    sp.add_argument("--id", required=True, help="ID of the pending new version")
+    sp.add_argument("--persona", action="store_true", help="Use the shared persona store")
+    sp.set_defaults(func=cmd_cancel_replacement)
 
     # memory list
     sp = mem_sub.add_parser("list", help="List memories")
@@ -1478,8 +1525,11 @@ def build_parser():
     sp.add_argument("query", help="Search query")
     sp.add_argument("--limit", type=int, default=10, help="Max results")
     sp.add_argument("--min-score", type=float, help="Minimum score filter (v2.1.0)")
-    sp.add_argument("--include-expired", action="store_true",
+    dates = sp.add_mutually_exclusive_group()
+    dates.add_argument("--as-of", help="Only facts effective on YYYY-MM-DD")
+    dates.add_argument("--include-expired", action="store_true",
                     help="v3.16.1: 历史模式——不过滤已过期/尚未生效的记录（默认排除）")
+    sp.add_argument("--retrieval", choices=("bm25", "dense", "hybrid", "rerank"), default="bm25")
     sp.set_defaults(func=cmd_memory_search)
 
     # memory update
@@ -1504,6 +1554,55 @@ def build_parser():
     sp.add_argument("--id2", required=True, help="Second memory ID")
     sp.set_defaults(func=cmd_memory_merge)
 
+    feedback = mem_sub.add_parser("feedback", help="Project corrections with explicit scope")
+    actions = feedback.add_subparsers(dest="feedback_action", required=True)
+    for action in ("record","withdraw","link","guidance","history"):
+        sub = actions.add_parser(action)
+        sub.add_argument("--workspace")
+        sub.set_defaults(func=cmd_memory_feedback)
+        if action in ("record", "withdraw", "link"):
+            sub.add_argument("--confirm", dest="confirmed", action="store_true",
+                             help="Commit an explicitly user-confirmed change, otherwise preview")
+            sub.add_argument("--ref", help="Unique evidence reference for this change")
+            sub.add_argument("--start", help="Effective date YYYY-MM-DD")
+        if action == "record":
+            sub.add_argument("quote", help="Correction using quoted original and replacement")
+            sub.add_argument("--scene",required=True)
+            sub.add_argument("--aspect",required=True)
+            scope = sub.add_mutually_exclusive_group(required=True)
+            scope.add_argument("--item", help="Only for this item ID")
+            scope.add_argument("--reuse",action="store_true",help="Confirmed for other items in the scene")
+            sub.add_argument("--alias",dest="aliases",action="append",default=[])
+            sub.add_argument("--end",help="Inclusive last valid day")
+            sub.add_argument("--review",help="Stop and ask for review from this date")
+            sub.add_argument("--replaces",help="Prior correction ID in the same scope")
+        elif action == "withdraw":
+            sub.add_argument("target",help="Correction or scene link ID to stop using")
+        elif action == "link":
+            sub.add_argument("target",help="Reusable correction ID")
+            sub.add_argument("--alias",required=True,help="Additional explicitly approved scene")
+        elif action == "guidance":
+            sub.add_argument("--scene",required=True)
+            sub.add_argument("--item")
+            sub.add_argument("--aspect")
+            sub.add_argument("--as-of")
+            sub.add_argument("--semantic",action="store_true",help="Suggest nearby scenes for review only")
+
+    sp = mem_sub.add_parser("recall", help="Resolve confirmed aliases and check a Chinese question")
+    sp.add_argument("query", help="One question about a single subject")
+    sp.add_argument("--workspace", help="Project workspace name")
+    sp.add_argument("--as-of", help="Effective date YYYY-MM-DD")
+    sp.add_argument("--semantic", action="store_true", help="Allow optional local BGE quote retrieval")
+    sp.set_defaults(func=cmd_memory_recall)
+
+    sp = mem_sub.add_parser("evidence", help="Check a single-valued field against confirmed records")
+    sp.add_argument("query", nargs="?", help="Simple Chinese question, e.g. 海报的主色是什么")
+    sp.add_argument("--entity", help="Exact entity instead of a question")
+    sp.add_argument("--field", help="Exact single-valued field, requires --entity")
+    sp.add_argument("--workspace", help="Project workspace name")
+    sp.add_argument("--as-of", help="Effective date YYYY-MM-DD")
+    sp.set_defaults(func=cmd_memory_evidence)
+
     # memory context
     sp = mem_sub.add_parser("context", help="Get context for injection (token-optimized)")
     sp.add_argument("query", help="Context query")
@@ -1512,6 +1611,11 @@ def build_parser():
     sp.add_argument("--workspace-only", action="store_true",
                     help="v3.6.0: restrict to global-workspace (promoted) memories only")
     sp.add_argument("--workspace", help="Workspace name (defaults to current)")
+    sp.add_argument("--as-of", help="Only facts effective on YYYY-MM-DD")
+    sp.add_argument("--retrieval", choices=("bm25", "dense", "hybrid", "rerank"), default="bm25")
+    sp.add_argument("--scene",help="Include applicable project corrections for this scene")
+    sp.add_argument("--item",help="Item ID for exceptions, requires --scene")
+    sp.add_argument("--aspect",help="Restrict to a feedback aspect, requires --scene")
     sp.set_defaults(func=cmd_memory_context)
 
     # memory stats
@@ -2165,6 +2269,8 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    from sb_local_runtime import setup
+    setup(args)
 
     if not hasattr(args, 'func'):
         parser.print_help()
@@ -2177,10 +2283,12 @@ def main():
     # 吞掉。原版损坏后追加仍返回 0，调用方以为写入成功。
     try:
         sys.exit(args.func(args) or 0)
+    except MemoryPolicyError as e:
+        parser.error(str(e))
     except CorruptStoreError as e:
         print(f"✗ 存储损坏，已拒绝写入：{e.path}", file=sys.stderr)
         print(f"  原因：{e.reason}", file=sys.stderr)
-        print("  主文件未被改动。修复 JSON 后重试，或删除该文件让超脑重新初始化。",
+        print("  请保留原文件，检查文件格式和读取权限，必要时从已验证的备份恢复。",
               file=sys.stderr)
         sys.exit(2)
 
